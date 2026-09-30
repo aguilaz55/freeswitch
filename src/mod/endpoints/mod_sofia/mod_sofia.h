@@ -313,6 +313,8 @@ typedef enum {
 	PFLAG_USE_PORT_FOR_ACL_CHECK,
 	PFLAG_ENABLE_CHAT_API_PROTO,
 	PFLAG_ENABLE_INFO_API_REQUEST,
+	/* Telvox: perfil de borde para troncales de terceros (BYOC). Ver sofia.c "telvox-strict-edge". */
+	PFLAG_TELVOX_STRICT_EDGE,
 
 	/* No new flags below this line */
 	PFLAG_MAX
