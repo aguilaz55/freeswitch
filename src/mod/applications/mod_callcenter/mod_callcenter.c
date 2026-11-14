@@ -34,11 +34,17 @@
 #include <switch.h>
 
 #define CALLCENTER_EVENT "callcenter::info"
+#define TV_CONVERSATION_EVENT "telvox::conversation"
 
 #define CC_AGENT_TYPE_CALLBACK "Callback"
 #define CC_AGENT_TYPE_UUID_STANDBY "uuid-standby"
 #define CC_SQLITE_DB_NAME "callcenter"
 #define CC_APP_KEY "mod_callcenter"
+
+#define TV_CC_CONF_PRIVATE_KEY "tv_callcenter_conference_context"
+#define TV_CC_CONF_PROFILE "telvox-conversation"
+#define TV_CC_CONF_ADMISSION_TIMEOUT_MS 3000
+#define TV_CC_CONF_RETURN_TIMEOUT_MS 5000
 
 
 /* Prototypes */
@@ -54,6 +60,7 @@ SWITCH_MODULE_DEFINITION(mod_callcenter, mod_callcenter_load, mod_callcenter_shu
 static switch_status_t load_agent(const char *agent_name, switch_event_t *params, switch_xml_t x_agents_cfg);
 static switch_status_t load_tiers(switch_bool_t load_all, const char *queue_name, const char *agent_name, switch_event_t *params, switch_xml_t x_tiers_cfg);
 static const char *global_cf = "callcenter.conf";
+switch_cache_db_handle_t *cc_get_db_handle(void);
 
 struct cc_status_table {
 	const char *name;
@@ -423,6 +430,7 @@ typedef enum {
 
 static struct {
 	switch_hash_t *queue_hash;
+	switch_hash_t *claim_hash;
 	int debug;
 	char *odbc_dsn;
 	char *dbname;
@@ -438,6 +446,33 @@ static struct {
 	switch_event_node_t *node;
 	int agent_originate_timeout;
 } globals;
+
+typedef struct {
+	char token[SWITCH_UUID_FORMATTED_LENGTH + 1];
+	char saved_state[256];
+	switch_bool_t inconsistent;
+} tv_cc_claim_t;
+typedef struct { switch_bool_t found; char state[256]; int external_count; } tv_cc_claim_agent_row_t;
+typedef struct { switch_bool_t found; char token[SWITCH_UUID_FORMATTED_LENGTH + 1]; char saved_state[256]; char claim_state[32]; } tv_cc_claim_row_t;
+typedef struct { switch_bool_t invalid; } tv_cc_claim_load_t;
+
+static switch_bool_t tv_cc_claim_agent_name(const char *a) { return a && !strncmp(a, "agent_", 6) && switch_is_digit_string(a + 6); }
+static switch_bool_t tv_cc_claim_token(const char *in, char *out) { switch_uuid_t u; if (zstr(in) || switch_uuid_parse(&u, in) != SWITCH_STATUS_SUCCESS) return SWITCH_FALSE; switch_uuid_format(out, &u); return SWITCH_TRUE; }
+static int tv_cc_claim_agent_cb(void *p, int n, char **v, char **c) { tv_cc_claim_agent_row_t *r=p; (void)c; if (!r->found && n == 2 && v[0] && v[1]) { r->found=SWITCH_TRUE; switch_copy_string(r->state,v[0],sizeof(r->state)); r->external_count=atoi(v[1]); } return 0; }
+static int tv_cc_claim_row_cb(void *p, int n, char **v, char **c) { tv_cc_claim_row_t *r=p; (void)c; if (!r->found && n == 3 && v[0] && v[1] && v[2]) { r->found=SWITCH_TRUE; switch_copy_string(r->token,v[0],sizeof(r->token)); switch_copy_string(r->saved_state,v[1],sizeof(r->saved_state)); switch_copy_string(r->claim_state,v[2],sizeof(r->claim_state)); } return 0; }
+/* All helper callers hold globals.mutex and use this handle directly. */
+static switch_bool_t tv_cc_claim_query_agent(switch_cache_db_handle_t *d, const char *a, tv_cc_claim_agent_row_t *r) { char *q=switch_mprintf("SELECT state,external_calls_count FROM agents WHERE name='%q'",a), *e=NULL; switch_status_t s; memset(r,0,sizeof(*r)); s=switch_cache_db_execute_sql_callback(d,q,tv_cc_claim_agent_cb,r,&e); switch_safe_free(q); if(e){free(e);return SWITCH_FALSE;} return s==SWITCH_STATUS_SUCCESS; }
+static switch_bool_t tv_cc_claim_query_row(switch_cache_db_handle_t *d, const char *a, tv_cc_claim_row_t *r) { char *q=switch_mprintf("SELECT token,saved_state,claim_state FROM telvox_agent_claims WHERE agent='%q'",a), *e=NULL; switch_status_t s; memset(r,0,sizeof(*r)); s=switch_cache_db_execute_sql_callback(d,q,tv_cc_claim_row_cb,r,&e); switch_safe_free(q); if(e){free(e);return SWITCH_FALSE;} return s==SWITCH_STATUS_SUCCESS; }
+static switch_bool_t tv_cc_claim_exec(switch_cache_db_handle_t *d, char *q, int *affected) { char *e=NULL; switch_status_t s=switch_cache_db_execute_sql(d,q,&e); *affected=switch_cache_db_affected_rows(d); switch_safe_free(q); if(e){free(e);return SWITCH_FALSE;} return s==SWITCH_STATUS_SUCCESS; }
+static tv_cc_claim_t *tv_cc_claim_find_locked(const char *a) { return globals.claim_hash ? switch_core_hash_find(globals.claim_hash,a) : NULL; }
+static switch_bool_t tv_cc_claim_add_locked(const char *a,const char *t,const char *saved,switch_bool_t bad) { tv_cc_claim_t *x; if(tv_cc_claim_find_locked(a))return SWITCH_TRUE; if(!(x=(tv_cc_claim_t *)malloc(sizeof(*x))))return SWITCH_FALSE; memset(x,0,sizeof(*x));switch_copy_string(x->token,t,sizeof(x->token));switch_copy_string(x->saved_state,saved,sizeof(x->saved_state));x->inconsistent=bad;switch_core_hash_insert(globals.claim_hash,a,x);return SWITCH_TRUE; }
+static void tv_cc_claim_remove_locked(const char *a) { tv_cc_claim_t *x=tv_cc_claim_find_locked(a);if(x){switch_core_hash_delete(globals.claim_hash,a);switch_safe_free(x);} }
+static switch_bool_t tv_cc_claim_active_locked(const char *a) { return tv_cc_claim_find_locked(a)?SWITCH_TRUE:SWITCH_FALSE; }
+static void tv_cc_claim_destroy_locked(void) { switch_hash_index_t *hi=NULL; if (!globals.claim_hash) return; for (hi=switch_core_hash_first(globals.claim_hash); hi; hi=switch_core_hash_next(&hi)) { const void *key; switch_ssize_t keylen; void *value=NULL; switch_core_hash_this(hi,&key,&keylen,&value); switch_safe_free(value); } switch_core_hash_destroy(&globals.claim_hash); }
+static switch_bool_t tv_cc_claim_reserve_locked(switch_cache_db_handle_t *d,const char *a,tv_cc_claim_t *x) { tv_cc_claim_agent_row_t r; int n=0; if(!tv_cc_claim_query_agent(d,a,&r)||!r.found||r.external_count!=0)goto bad; if(!strcasecmp(r.state,"Idle")||!strcasecmp(r.state,"Waiting")){if(!tv_cc_claim_exec(d,switch_mprintf("UPDATE agents SET state='Reserved' WHERE name='%q' AND state IN ('Idle','Waiting') AND external_calls_count=0",a),&n)||n!=1)goto bad;} if(!tv_cc_claim_query_agent(d,a,&r)||!r.found||r.external_count!=0||strcasecmp(r.state,"Reserved"))goto bad;x->inconsistent=SWITCH_FALSE;return SWITCH_TRUE;bad:x->inconsistent=SWITCH_TRUE;return SWITCH_FALSE; }
+static int tv_cc_claim_load_cb(void *p,int n,char **v,char **c){tv_cc_claim_load_t *load=(tv_cc_claim_load_t *)p;char token[SWITCH_UUID_FORMATTED_LENGTH+1];(void)c;if(n!=3||!v[0]||!v[1]||!v[2]||!tv_cc_claim_agent_name(v[0])||!tv_cc_claim_token(v[1],token)|| (strcasecmp(v[2],"Idle")&&strcasecmp(v[2],"Waiting")) || !tv_cc_claim_add_locked(v[0],token,v[2],SWITCH_TRUE))load->invalid=SWITCH_TRUE;return 0;}
+static switch_bool_t tv_cc_claim_bootstrap(void) { switch_cache_db_handle_t *d=NULL; char *e=NULL; switch_hash_index_t *hi=NULL; tv_cc_claim_load_t load={0}; if(!globals.global_database_lock)return SWITCH_FALSE; switch_mutex_lock(globals.mutex); if(!(d=cc_get_db_handle()))goto fail; if(switch_cache_db_execute_sql_callback(d,"SELECT agent,token,saved_state FROM telvox_agent_claims WHERE claim_state IN ('active','releasing')",tv_cc_claim_load_cb,&load,&e)!=SWITCH_STATUS_SUCCESS||e||load.invalid)goto fail; for(hi=switch_core_hash_first(globals.claim_hash);hi;hi=switch_core_hash_next(&hi)){const void *k;switch_ssize_t l;void *v=NULL;switch_core_hash_this(hi,&k,&l,&v);tv_cc_claim_reserve_locked(d,(const char *)k,(tv_cc_claim_t *)v);} switch_cache_db_release_db_handle(&d);switch_mutex_unlock(globals.mutex);return SWITCH_TRUE;fail:if(e)free(e);switch_cache_db_release_db_handle(&d);switch_mutex_unlock(globals.mutex);return SWITCH_FALSE;}
+
 
 #define CC_QUEUE_CONFIGITEM_COUNT 100
 
@@ -854,6 +889,406 @@ struct call_helper {
 	switch_memory_pool_t *pool;
 };
 
+typedef enum {
+	TV_CC_CONF_NONE = 0,
+	TV_CC_CONF_AGENT_JOINING,
+	TV_CC_CONF_MEMBER_REQUESTED,
+	TV_CC_CONF_MEMBER_JOINING,
+	TV_CC_CONF_ACTIVE,
+	TV_CC_CONF_FAILED,
+	TV_CC_CONF_ENDED
+} tv_cc_conference_state_t;
+
+typedef struct tv_cc_conference_ctx {
+	switch_mutex_t *mutex;
+	switch_memory_pool_t *pool;
+	tv_cc_conference_state_t state;
+	switch_time_t connected_at_us;
+	char *room;
+	char *owner_id;
+	char *conversation_id;
+	char *agent_uuid;
+	char *agent_member_id;
+	char *member_member_id;
+	char *failure_reason;
+} tv_cc_conference_ctx_t;
+
+/* The final true flag is the observable commit marker. Fields without that
+ * flag are deliberately incomplete and consumers must reject them. */
+static void tv_cc_conference_clear_connected_marker(switch_channel_t *channel)
+{
+	if (!channel) return;
+	switch_channel_set_variable(channel, "tv_conversation_connected", NULL);
+	switch_channel_set_variable(channel, "tv_conversation_connected_owner_id", NULL);
+	switch_channel_set_variable(channel, "tv_conversation_connected_id", NULL);
+	switch_channel_set_variable(channel, "tv_conversation_connected_room", NULL);
+	switch_channel_set_variable(channel, "tv_conversation_connected_customer_uuid", NULL);
+	switch_channel_set_variable(channel, "tv_conversation_connected_agent_uuid", NULL);
+	switch_channel_set_variable(channel, "tv_conversation_connected_at_us", NULL);
+}
+
+static void tv_cc_conference_write_connected_fields(switch_channel_t *channel,
+											 tv_cc_conference_ctx_t *ctx, const char *customer_uuid)
+{
+	if (!channel || !ctx || zstr(customer_uuid)) return;
+	switch_channel_set_variable(channel, "tv_conversation_connected_owner_id", ctx->owner_id);
+	switch_channel_set_variable(channel, "tv_conversation_connected_id", ctx->conversation_id);
+	switch_channel_set_variable(channel, "tv_conversation_connected_room", ctx->room);
+	switch_channel_set_variable(channel, "tv_conversation_connected_customer_uuid", customer_uuid);
+	switch_channel_set_variable(channel, "tv_conversation_connected_agent_uuid", ctx->agent_uuid);
+	switch_channel_set_variable_printf(channel, "tv_conversation_connected_at_us", "%" SWITCH_TIME_T_FMT,
+										ctx->connected_at_us);
+}
+
+static tv_cc_conference_state_t tv_cc_conference_state(tv_cc_conference_ctx_t *ctx)
+{
+	tv_cc_conference_state_t state = TV_CC_CONF_NONE;
+
+	if (ctx) {
+		switch_mutex_lock(ctx->mutex);
+		state = ctx->state;
+		switch_mutex_unlock(ctx->mutex);
+	}
+
+	return state;
+}
+
+static void tv_cc_conference_set_state(tv_cc_conference_ctx_t *ctx, tv_cc_conference_state_t state, const char *failure_reason)
+{
+	if (!ctx) return;
+
+	switch_mutex_lock(ctx->mutex);
+	ctx->state = state;
+	if (failure_reason && !ctx->failure_reason) {
+		ctx->failure_reason = switch_core_strdup(ctx->pool, failure_reason);
+	}
+	switch_mutex_unlock(ctx->mutex);
+}
+
+static switch_bool_t tv_cc_valid_owner_id(const char *value)
+{
+	const char *p;
+	size_t len;
+
+	if (zstr(value) || value[0] == '0' || (len = strlen(value)) > 19) return SWITCH_FALSE;
+	for (p = value; *p; p++) {
+		if (*p < '0' || *p > '9') return SWITCH_FALSE;
+	}
+
+	return SWITCH_TRUE;
+}
+
+static switch_bool_t tv_cc_valid_canonical_uuid(const char *value)
+{
+	switch_uuid_t uuid;
+	char canonical[SWITCH_UUID_FORMATTED_LENGTH + 1] = "";
+
+	if (zstr(value) || switch_uuid_parse(&uuid, value) != SWITCH_STATUS_SUCCESS) return SWITCH_FALSE;
+	switch_uuid_format(canonical, &uuid);
+
+	return !strcmp(value, canonical) && strcmp(value, "00000000-0000-0000-0000-000000000000");
+}
+
+/*
+ * The room name is correlation only.  Authorization comes from owner_id placed
+ * on both live channels by the server-side directory/router path.
+ */
+static int tv_cc_conference_prepare(switch_core_session_t *member_session,
+									switch_core_session_t *agent_session,
+									tv_cc_conference_ctx_t **ctxp,
+									const char **failure_reason)
+{
+	switch_channel_t *member_channel = switch_core_session_get_channel(member_session);
+	switch_channel_t *agent_channel = switch_core_session_get_channel(agent_session);
+	const char *room = switch_channel_get_variable(member_channel, "tv_conversation_room");
+	const char *owner_id = switch_channel_get_variable(member_channel, "tv_conversation_owner_id");
+	const char *conversation_id = switch_channel_get_variable(member_channel, "tv_conversation_id");
+	const char *member_owner_id = switch_channel_get_variable(member_channel, "owner_id");
+	const char *agent_owner_id = switch_channel_get_variable(agent_channel, "owner_id");
+	const char *agent_room = switch_channel_get_variable(agent_channel, "tv_conversation_room");
+	const char *agent_conversation_owner_id = switch_channel_get_variable(agent_channel, "tv_conversation_owner_id");
+	const char *agent_conversation_id = switch_channel_get_variable(agent_channel, "tv_conversation_id");
+	char *expected_room = NULL;
+	tv_cc_conference_ctx_t *ctx;
+	int present = !zstr(room) + !zstr(owner_id) + !zstr(conversation_id);
+	int agent_present = !zstr(agent_room) + !zstr(agent_conversation_owner_id) + !zstr(agent_conversation_id);
+
+	*ctxp = NULL;
+	*failure_reason = NULL;
+	if (!present) return 0;
+	if (present != 3) {
+		*failure_reason = "partial-conversation-identity";
+		return -1;
+	}
+	if (!tv_cc_valid_owner_id(owner_id) || !tv_cc_valid_canonical_uuid(conversation_id)) {
+		*failure_reason = "invalid-conversation-identity";
+		return -1;
+	}
+	expected_room = switch_mprintf("tvc_%s_%s", owner_id, conversation_id);
+	if (strcmp(room, expected_room)) {
+		switch_safe_free(expected_room);
+		*failure_reason = "conversation-room-mismatch";
+		return -1;
+	}
+	switch_safe_free(expected_room);
+	if (zstr(member_owner_id) || strcmp(member_owner_id, owner_id)) {
+		*failure_reason = "member-owner-mismatch";
+		return -1;
+	}
+	if (zstr(agent_owner_id) || strcmp(agent_owner_id, owner_id)) {
+		*failure_reason = "agent-owner-mismatch";
+		return -1;
+	}
+	if ((agent_present && agent_present != 3) ||
+		(agent_present == 3 && (strcmp(agent_room, room) || strcmp(agent_conversation_owner_id, owner_id) ||
+							 strcmp(agent_conversation_id, conversation_id)))) {
+		*failure_reason = "agent-conversation-identity-conflict";
+		return -1;
+	}
+	if (switch_channel_test_flag(member_channel, CF_CONFERENCE) || switch_channel_test_flag(agent_channel, CF_CONFERENCE)) {
+		*failure_reason = "channel-already-in-conference";
+		return -1;
+	}
+
+	ctx = switch_core_session_alloc(member_session, sizeof(*ctx));
+	ctx->pool = switch_core_session_get_pool(member_session);
+	switch_mutex_init(&ctx->mutex, SWITCH_MUTEX_NESTED, ctx->pool);
+	ctx->state = TV_CC_CONF_AGENT_JOINING;
+	ctx->room = switch_core_session_strdup(member_session, room);
+	ctx->owner_id = switch_core_session_strdup(member_session, owner_id);
+	ctx->conversation_id = switch_core_session_strdup(member_session, conversation_id);
+	ctx->agent_uuid = switch_core_session_strdup(member_session, switch_core_session_get_uuid(agent_session));
+
+	/* Stamp only after both independently sourced owner markers passed. */
+	switch_channel_set_variable(agent_channel, "tv_conversation_room", ctx->room);
+	switch_channel_set_variable(agent_channel, "tv_conversation_owner_id", ctx->owner_id);
+	switch_channel_set_variable(agent_channel, "tv_conversation_id", ctx->conversation_id);
+	switch_channel_set_private(agent_channel, TV_CC_CONF_PRIVATE_KEY, ctx);
+	/* A standby channel can carry variables from an earlier generation. Invalidate
+	 * the authority flag before changing any opt-in conversation state. */
+	tv_cc_conference_clear_connected_marker(member_channel);
+	tv_cc_conference_clear_connected_marker(agent_channel);
+	switch_channel_set_variable(member_channel, "conference_silent_entry", "true");
+	switch_channel_set_variable(agent_channel, "conference_silent_entry", "true");
+	switch_channel_set_variable(member_channel, "hangup_after_conference", "false");
+	switch_channel_set_private(member_channel, TV_CC_CONF_PRIVATE_KEY, ctx);
+	*ctxp = ctx;
+	return 1;
+}
+
+static switch_bool_t tv_cc_conference_api_member_matches(tv_cc_conference_ctx_t *ctx, const char *member_id,
+														 const char *channel_uuid)
+{
+	switch_stream_handle_t stream = { 0 };
+	char *cmd;
+	switch_status_t status;
+	switch_bool_t matches = SWITCH_FALSE;
+
+	if (!ctx || zstr(member_id) || !switch_is_digit_string(member_id) || zstr(channel_uuid)) return SWITCH_FALSE;
+	SWITCH_STANDARD_STREAM(stream);
+	cmd = switch_mprintf("%s get-uuid %s", ctx->room, member_id);
+	status = switch_api_execute("conference", cmd, NULL, &stream);
+	if (status == SWITCH_STATUS_SUCCESS && stream.data && !strcmp((const char *) stream.data, channel_uuid)) {
+		matches = SWITCH_TRUE;
+	}
+	switch_safe_free(cmd);
+	switch_safe_free(stream.data);
+
+	return matches;
+}
+
+/*
+ * conference_name/member_id and CF_CONFERENCE are early channel markers.  The
+ * API lookup is the admission predicate: it proves that this exact member id
+ * is currently registered in this exact room for this exact channel UUID.
+ */
+static switch_bool_t tv_cc_channel_in_conference(switch_channel_t *channel, tv_cc_conference_ctx_t *ctx, char **member_id)
+{
+	const char *room;
+	const char *id;
+	char stable_id[32] = "";
+	const char *channel_uuid;
+
+	if (!channel || !ctx || !switch_channel_up(channel) || !switch_channel_test_flag(channel, CF_CONFERENCE)) return SWITCH_FALSE;
+	room = switch_channel_get_variable(channel, "conference_name");
+	id = switch_channel_get_variable(channel, "conference_member_id");
+	if (zstr(room) || strcmp(room, ctx->room) || zstr(id) || !switch_is_digit_string(id) || !strcmp(id, "0")) return SWITCH_FALSE;
+	switch_copy_string(stable_id, id, sizeof(stable_id));
+	channel_uuid = switch_channel_get_uuid(channel);
+	if (!tv_cc_conference_api_member_matches(ctx, stable_id, channel_uuid)) return SWITCH_FALSE;
+	if (member_id) *member_id = switch_core_strdup(ctx->pool, stable_id);
+	return SWITCH_TRUE;
+}
+
+static switch_bool_t tv_cc_wait_for_conference_member(switch_channel_t *channel, tv_cc_conference_ctx_t *ctx,
+										 char **member_id, uint32_t timeout_ms)
+{
+	uint32_t waited = 0;
+
+	while (globals.running && waited < timeout_ms) {
+		if (tv_cc_channel_in_conference(channel, ctx, member_id)) return SWITCH_TRUE;
+		if (!switch_channel_up(channel)) break;
+		switch_yield(10000);
+		waited += 10;
+	}
+
+	return SWITCH_FALSE;
+}
+
+static void tv_cc_conference_kick(tv_cc_conference_ctx_t *ctx, const char *member_id)
+{
+	switch_stream_handle_t stream = { 0 };
+	char *cmd;
+
+	if (!ctx || zstr(member_id) || !switch_is_digit_string(member_id)) return;
+	SWITCH_STANDARD_STREAM(stream);
+	cmd = switch_mprintf("%s kick %s", ctx->room, member_id);
+	switch_api_execute("conference", cmd, NULL, &stream);
+	switch_safe_free(cmd);
+	switch_safe_free(stream.data);
+}
+
+static switch_bool_t tv_cc_owns_generation(switch_channel_t *channel, tv_cc_conference_ctx_t *ctx)
+{
+	const char *room, *owner, *generation;
+	if (!channel || !ctx || switch_channel_get_private(channel, TV_CC_CONF_PRIVATE_KEY) != ctx) return SWITCH_FALSE;
+	room = switch_channel_get_variable(channel, "tv_conversation_room");
+	owner = switch_channel_get_variable(channel, "tv_conversation_owner_id");
+	generation = switch_channel_get_variable(channel, "tv_conversation_id");
+	return room && owner && generation && !strcmp(room, ctx->room) &&
+		!strcmp(owner, ctx->owner_id) && !strcmp(generation, ctx->conversation_id);
+}
+
+/* A transfer intent alone cannot keep a customer orphaned. The controller
+ * must admit the successor first and publish its UUID before removing the
+ * original agent. No bridge UUID, caller ID or timing heuristic is authority. */
+static switch_bool_t tv_cc_successor_admitted(switch_channel_t *agent_channel,
+											 switch_channel_t *member_channel, tv_cc_conference_ctx_t *ctx)
+{
+	switch_core_session_t *successor_session;
+	switch_channel_t *successor;
+	const char *value, *owner, *conversation_owner, *generation, *room;
+	char successor_uuid[SWITCH_UUID_FORMATTED_LENGTH + 1];
+	switch_bool_t admitted = SWITCH_FALSE;
+	value = switch_channel_get_variable(agent_channel, "tv_conversation_successor_uuid");
+	if (!tv_cc_valid_canonical_uuid(value) || !strcmp(value, ctx->agent_uuid) ||
+		!strcmp(value, switch_channel_get_uuid(member_channel))) return SWITCH_FALSE;
+	switch_copy_string(successor_uuid, value, sizeof(successor_uuid));
+	if (!(successor_session = switch_core_session_locate(successor_uuid))) return SWITCH_FALSE;
+	successor = switch_core_session_get_channel(successor_session);
+	owner = switch_channel_get_variable(successor, "owner_id");
+	conversation_owner = switch_channel_get_variable(successor, "tv_conversation_owner_id");
+	generation = switch_channel_get_variable(successor, "tv_conversation_id");
+	room = switch_channel_get_variable(successor, "tv_conversation_room");
+	if (owner && conversation_owner && generation && room && !strcmp(owner, ctx->owner_id) &&
+		!strcmp(conversation_owner, ctx->owner_id) &&
+		!strcmp(generation, ctx->conversation_id) && !strcmp(room, ctx->room)) {
+		admitted = tv_cc_channel_in_conference(successor, ctx, NULL);
+	}
+	switch_core_session_rwunlock(successor_session);
+	return admitted;
+}
+
+/* A customer-scoped event for outbound ESL myevents. Preserve the native
+ * callcenter::info event and its agent-scoped Unique-ID unchanged. */
+static void tv_cc_notify_connected(switch_channel_t *customer, tv_cc_conference_ctx_t *ctx)
+{
+	switch_event_t *event;
+	if (!ctx || switch_event_create_subclass(&event, SWITCH_EVENT_CUSTOM, TV_CONVERSATION_EVENT) != SWITCH_STATUS_SUCCESS) return;
+	switch_channel_event_set_data(customer, event);
+	switch_event_add_header_string(event, SWITCH_STACK_BOTTOM, "Conversation-Action", "connected");
+	switch_event_add_header_string(event, SWITCH_STACK_BOTTOM, "Conversation-ID", ctx->conversation_id);
+	switch_event_add_header_string(event, SWITCH_STACK_BOTTOM, "Conversation-Room", ctx->room);
+	switch_event_add_header_string(event, SWITCH_STACK_BOTTOM, "Conversation-Owner-ID", ctx->owner_id);
+	switch_event_add_header_string(event, SWITCH_STACK_BOTTOM, "Conversation-Customer-UUID", switch_channel_get_uuid(customer));
+	switch_event_add_header_string(event, SWITCH_STACK_BOTTOM, "Conversation-Agent-UUID", ctx->agent_uuid);
+	switch_event_add_header_string(event, SWITCH_STACK_BOTTOM, "Conversation-Customer-Member-ID", ctx->member_member_id);
+	switch_event_add_header_string(event, SWITCH_STACK_BOTTOM, "Conversation-Agent-Member-ID", ctx->agent_member_id);
+	switch_event_add_header(event, SWITCH_STACK_BOTTOM, "Conversation-Connected-At-Us", "%" SWITCH_TIME_T_FMT,
+							ctx->connected_at_us);
+	switch_event_fire(&event);
+}
+
+static void tv_cc_commit_connected(switch_channel_t *customer, switch_channel_t *agent,
+								   tv_cc_conference_ctx_t *ctx)
+{
+	const char *customer_uuid;
+	if (!customer || !agent || !ctx) return;
+	customer_uuid = switch_channel_get_uuid(customer);
+	ctx->connected_at_us = switch_micro_time_now();
+
+	/* The agent copy is diagnostic. The customer marker is authoritative and its
+	 * true flag is written last, after every identity field and ACTIVE state. */
+	tv_cc_conference_write_connected_fields(customer, ctx, customer_uuid);
+	tv_cc_conference_write_connected_fields(agent, ctx, customer_uuid);
+	switch_channel_set_variable(agent, "tv_conversation_connected", "true");
+	tv_cc_conference_set_state(ctx, TV_CC_CONF_ACTIVE, NULL);
+	switch_channel_set_variable(customer, "tv_conversation_connected", "true");
+
+#ifdef TV_CC_TESTING
+	{
+		const char *pause = switch_channel_get_variable(customer, "tv_test_pause_after_conversation_commit_ms");
+		uint32_t pause_ms = pause ? (uint32_t) atoi(pause) : 0;
+		if (pause_ms > 0 && pause_ms <= 5000) {
+			switch_channel_set_variable(customer, "tv_test_conversation_commit_ready", "true");
+			switch_yield(pause_ms * 1000);
+		}
+	}
+#endif
+	tv_cc_notify_connected(customer, ctx);
+}
+
+static switch_bool_t tv_cc_wait_for_standby_return(switch_channel_t *channel, uint32_t timeout_ms)
+{
+	uint32_t waited = 0;
+
+	while (globals.running && switch_channel_up(channel) && waited < timeout_ms) {
+		const char *app = switch_channel_get_variable(channel, SWITCH_CURRENT_APPLICATION_VARIABLE);
+		const char *destination = switch_channel_get_variable(channel, "destination_number");
+		if (!switch_channel_test_flag(channel, CF_CONFERENCE) && app && !strcasecmp(app, "playback") &&
+			destination && !strcmp(destination, "agent_standby")) {
+			return SWITCH_TRUE;
+		}
+		switch_yield(10000);
+		waited += 10;
+	}
+
+	return SWITCH_FALSE;
+}
+
+static void tv_cc_conference_clear_agent_generation(switch_channel_t *agent_channel, tv_cc_conference_ctx_t *ctx)
+{
+	const char *room;
+	const char *owner_id;
+	const char *conversation_id;
+
+	if (!agent_channel || !ctx || switch_channel_get_private(agent_channel, TV_CC_CONF_PRIVATE_KEY) != ctx) return;
+	room = switch_channel_get_variable(agent_channel, "tv_conversation_room");
+	owner_id = switch_channel_get_variable(agent_channel, "tv_conversation_owner_id");
+	conversation_id = switch_channel_get_variable(agent_channel, "tv_conversation_id");
+	if (room && owner_id && conversation_id && !strcmp(room, ctx->room) &&
+		!strcmp(owner_id, ctx->owner_id) && !strcmp(conversation_id, ctx->conversation_id)) {
+		/* Only the matching origin generation may clear its successor marker. */
+		switch_channel_set_variable(agent_channel, "tv_conversation_successor_uuid", NULL);
+		switch_channel_set_variable(agent_channel, "tv_conversation_room", NULL);
+		switch_channel_set_variable(agent_channel, "tv_conversation_owner_id", NULL);
+		switch_channel_set_variable(agent_channel, "tv_conversation_id", NULL);
+	}
+	switch_channel_set_private(agent_channel, TV_CC_CONF_PRIVATE_KEY, NULL);
+}
+
+static void tv_cc_conference_add_event_headers(switch_event_t *event, tv_cc_conference_ctx_t *ctx)
+{
+	if (!event || !ctx) return;
+	switch_event_add_header_string(event, SWITCH_STACK_BOTTOM, "CC-Bridge-Type", "conference");
+	switch_event_add_header_string(event, SWITCH_STACK_BOTTOM, "CC-Conversation-Room", ctx->room);
+	switch_event_add_header_string(event, SWITCH_STACK_BOTTOM, "CC-Conversation-Owner-ID", ctx->owner_id);
+	switch_event_add_header_string(event, SWITCH_STACK_BOTTOM, "CC-Conversation-ID", ctx->conversation_id);
+	if (ctx->agent_member_id) switch_event_add_header_string(event, SWITCH_STACK_BOTTOM, "CC-Agent-Conference-Member-ID", ctx->agent_member_id);
+	if (ctx->member_member_id) switch_event_add_header_string(event, SWITCH_STACK_BOTTOM, "CC-Member-Conference-Member-ID", ctx->member_member_id);
+	if (ctx->failure_reason) switch_event_add_header_string(event, SWITCH_STACK_BOTTOM, "CC-Conference-Failure", ctx->failure_reason);
+}
+
 int cc_queue_count(const char *queue)
 {
 	char *sql;
@@ -930,8 +1365,9 @@ done:
 cc_status_t cc_agent_del(const char *agent)
 {
 	cc_status_t result = CC_STATUS_SUCCESS;
-
 	char *sql;
+	switch_mutex_lock(globals.mutex);
+	if (tv_cc_claim_active_locked(agent)) { switch_mutex_unlock(globals.mutex); return CC_STATUS_FALSE; }
 
 	switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_DEBUG, "Deleted Agent %s\n", agent);
 	sql = switch_mprintf("DELETE FROM agents WHERE name = '%q';"
@@ -939,6 +1375,7 @@ cc_status_t cc_agent_del(const char *agent)
 			agent, agent);
 	cc_execute_sql(NULL, sql, NULL);
 	switch_safe_free(sql);
+	switch_mutex_unlock(globals.mutex);
 	return result;
 }
 
@@ -1000,6 +1437,9 @@ cc_status_t cc_agent_update(const char *key, const char *value, const char *agen
 	char *sql;
 	char res[256] = "";
 	switch_event_t *event;
+	/* A durable claim owns state until exact release; reject direct setters. */
+	switch_mutex_lock(globals.mutex);
+	if (tv_cc_claim_active_locked(agent)) { switch_mutex_unlock(globals.mutex); return CC_STATUS_FALSE; }
 
 	/* Check to see if agent already exist */
 	sql = switch_mprintf("SELECT count(*) FROM agents WHERE name = '%q'", agent);
@@ -1176,6 +1616,7 @@ cc_status_t cc_agent_update(const char *key, const char *value, const char *agen
 	}
 
 done:
+	switch_mutex_unlock(globals.mutex);
 	if (result == CC_STATUS_SUCCESS) {
 		switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_DEBUG, "Updated Agent %s set %s = %s\n", agent, key, value);
 	}
@@ -1573,6 +2014,7 @@ static switch_status_t load_config(switch_memory_pool_t *pool)
 	switch_cache_db_test_reactive(dbh, "select count(no_answer_delay_time) from agents", NULL, "alter table agents add no_answer_delay_time integer not null default 0;");
 	switch_cache_db_test_reactive(dbh, "select count(ready_time) from agents", "drop table agents", agents_sql);
 	switch_cache_db_test_reactive(dbh, "select count(external_calls_count) from agents", NULL, "alter table agents add external_calls_count integer not null default 0;");
+	switch_cache_db_test_reactive(dbh, "select count(agent) from telvox_agent_claims", NULL, "CREATE TABLE telvox_agent_claims (agent VARCHAR(255) PRIMARY KEY, token VARCHAR(36) NOT NULL, saved_state VARCHAR(255) NOT NULL, claim_state VARCHAR(16) NOT NULL);");
 	switch_cache_db_test_reactive(dbh, "select count(queue) from tiers", "drop table tiers" , tiers_sql);
 	/* This will rename column system for SQLite */
 	if (switch_cache_db_get_type(dbh) == SCDB_TYPE_CORE_DB) {
@@ -1695,6 +2137,10 @@ static void *SWITCH_THREAD_FUNC outbound_agent_thread_run(switch_thread_t *threa
 	switch_time_t t_member_called = atoi(h->member_joined_epoch);
 	switch_event_t *event = NULL;
 	int bridged = 1;
+	tv_cc_conference_ctx_t *conference_ctx = NULL;
+	const char *conference_failure = NULL;
+	int conference_mode = 0;
+	switch_bool_t standby_returned = SWITCH_TRUE;
 
 	switch_mutex_lock(globals.mutex);
 	globals.threads++;
@@ -1877,7 +2323,10 @@ static void *SWITCH_THREAD_FUNC outbound_agent_thread_run(switch_thread_t *threa
 			}
 
 			/* Playback this to the agent */
-			if (cc_warning_tone) {
+			if (cc_warning_tone &&
+				zstr(switch_channel_get_variable(member_channel, "tv_conversation_room")) &&
+				zstr(switch_channel_get_variable(member_channel, "tv_conversation_owner_id")) &&
+				zstr(switch_channel_get_variable(member_channel, "tv_conversation_id"))) {
 				switch_ivr_park_session(agent_session);
 				switch_channel_wait_for_flag(agent_channel, CF_PARK, SWITCH_TRUE, 5000, NULL);
 				playback_array(agent_session, cc_warning_tone);
@@ -1898,12 +2347,12 @@ static void *SWITCH_THREAD_FUNC outbound_agent_thread_run(switch_thread_t *threa
 		/* Agent Answered */
 		const char *agent_uuid = switch_core_session_get_uuid(agent_session);
 		switch_channel_t *member_channel = switch_core_session_get_channel(member_session);
-		switch_channel_t *agent_channel = switch_core_session_get_channel(agent_session);
-		const char *o_announce = NULL;
+			switch_channel_t *agent_channel = switch_core_session_get_channel(agent_session);
+			const char *o_announce = NULL;
 
 		switch_channel_set_variable(agent_channel, "cc_member_pre_answer_uuid", NULL);
 
-		if (!strcasecmp(h->queue_strategy,"ring-all") || !strcasecmp(h->queue_strategy,"ring-progressively")) {
+			if (!strcasecmp(h->queue_strategy,"ring-all") || !strcasecmp(h->queue_strategy,"ring-progressively")) {
 			char res[256];
 			/* Map the Agent to the member */
 			sql = switch_mprintf("UPDATE members SET serving_agent = '%q', serving_system = 'single_box', state = '%q'"
@@ -1922,16 +2371,50 @@ static void *SWITCH_THREAD_FUNC outbound_agent_thread_run(switch_thread_t *threa
 			switch_safe_free(sql);
 
 			if (atoi(res) == 0) {
+				/* This thread owns the callback session returned by originate.
+				 * It cleared the pre-answer marker before losing the member claim,
+				 * so the winner/member cleanup cannot find this exact B leg. */
+				if (!strcasecmp(h->agent_type, CC_AGENT_TYPE_CALLBACK)) {
+					switch_channel_hangup(agent_channel, SWITCH_CAUSE_LOSE_RACE);
+				}
 				goto done;
 			}
 			switch_core_session_hupall_matching_var("cc_member_pre_answer_uuid", h->member_uuid, SWITCH_CAUSE_LOSE_RACE);
 
-		}
+			}
+
+			conference_mode = tv_cc_conference_prepare(member_session, agent_session, &conference_ctx, &conference_failure);
+			if (conference_mode < 0) {
+				bridged = 0;
+				cause = SWITCH_CAUSE_DESTINATION_OUT_OF_ORDER;
+				switch_channel_set_variable(agent_channel, "cc_agent_bridged", "false");
+				switch_channel_set_variable(member_channel, "cc_agent_bridged", "false");
+				switch_channel_clear_app_flag_key(CC_APP_KEY, member_channel, CC_APP_AGENT_CONNECTING);
+				sql = switch_mprintf("UPDATE members SET state = '%q', serving_agent = '', serving_system = '' WHERE uuid = '%q' AND instance_id = '%q'",
+					cc_member_state2str(CC_MEMBER_STATE_WAITING), h->member_uuid, globals.cc_instance_id);
+				cc_execute_sql(NULL, sql, NULL);
+				switch_safe_free(sql);
+				if (!strcasecmp(h->agent_type, CC_AGENT_TYPE_CALLBACK)) {
+					switch_channel_hangup(agent_channel, cause);
+				}
+				if (switch_event_create_subclass(&event, SWITCH_EVENT_CUSTOM, CALLCENTER_EVENT) == SWITCH_STATUS_SUCCESS) {
+					switch_event_add_header_string(event, SWITCH_STACK_BOTTOM, "CC-Queue", h->queue_name);
+					switch_event_add_header_string(event, SWITCH_STACK_BOTTOM, "CC-Action", "bridge-agent-fail");
+					switch_event_add_header_string(event, SWITCH_STACK_BOTTOM, "CC-Hangup-Cause", switch_channel_cause2str(cause));
+					switch_event_add_header_string(event, SWITCH_STACK_BOTTOM, "CC-Agent", h->agent_name);
+					switch_event_add_header_string(event, SWITCH_STACK_BOTTOM, "CC-Agent-System", h->agent_system);
+					switch_event_add_header_string(event, SWITCH_STACK_BOTTOM, "CC-Member-UUID", h->member_uuid);
+					switch_event_add_header_string(event, SWITCH_STACK_BOTTOM, "CC-Member-Session-UUID", h->member_session_uuid);
+					switch_event_add_header_string(event, SWITCH_STACK_BOTTOM, "CC-Conference-Failure", conference_failure);
+					switch_event_fire(&event);
+				}
+				goto done;
+			}
 
 
-		t_agent_answered = local_epoch_time_now(NULL);
+			t_agent_answered = local_epoch_time_now(NULL);
 
-		if (switch_event_create_subclass(&event, SWITCH_EVENT_CUSTOM, CALLCENTER_EVENT) == SWITCH_STATUS_SUCCESS) {
+			if (!conference_mode && switch_event_create_subclass(&event, SWITCH_EVENT_CUSTOM, CALLCENTER_EVENT) == SWITCH_STATUS_SUCCESS) {
 			switch_caller_profile_t *member_profile = switch_channel_get_caller_profile(member_channel);
 			const char *member_dnis = member_profile->rdnis;
 
@@ -1953,7 +2436,7 @@ static void *SWITCH_THREAD_FUNC outbound_agent_thread_run(switch_thread_t *threa
 		}
 
 		/* Record session if record-template is provided */
-		if (h->record_template) {
+			if (h->record_template && !conference_mode) {
 			char *expanded = switch_channel_expand_variables(member_channel, h->record_template);
 			switch_channel_set_variable(member_channel, "cc_record_filename", expanded);
 			switch_ivr_record_session(member_session, expanded, 0, NULL);
@@ -1962,28 +2445,123 @@ static void *SWITCH_THREAD_FUNC outbound_agent_thread_run(switch_thread_t *threa
 			}
 		}
 
-		switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(member_session), SWITCH_LOG_DEBUG, "Agent %s answered \"%s\" <%s> from queue %s%s\n",
-				h->agent_name, h->member_cid_name, h->member_cid_number, h->queue_name, (h->record_template?" (Recorded)":""));
+			switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(member_session), SWITCH_LOG_DEBUG, "Agent %s answered \"%s\" <%s> from queue %s%s\n",
+					h->agent_name, h->member_cid_name, h->member_cid_number, h->queue_name,
+					(h->record_template ? (conference_mode ? " (Conference recorder required)" : " (Recorded)") : ""));
 
+		if (conference_mode && !strcasecmp(h->agent_type, CC_AGENT_TYPE_UUID_STANDBY)) {
+			const char *warning = switch_channel_get_variable(agent_channel, "cc_warning_tone");
+			/* Validate the conference contract before interrupting standby. */
+			if (warning) {
+				switch_ivr_park_session(agent_session);
+				switch_channel_wait_for_flag(agent_channel, CF_PARK, SWITCH_TRUE, 5000, NULL);
+				playback_array(agent_session, warning);
+			}
+		}
 		if ((o_announce = switch_channel_get_variable(member_channel, "cc_outbound_announce"))) {
 			playback_array(agent_session, o_announce);
 		}
 
-		/* This is used to set the reason for callcenter_function breakout */
-		switch_channel_set_variable(member_channel, "cc_agent_found", "true");
-		switch_channel_set_variable(member_channel, "cc_agent_uuid", agent_uuid);
+			/* Native bridge can release callcenter_function now. Conference waits for paired admission. */
+			if (!conference_mode) {
+				switch_channel_set_variable(member_channel, "cc_agent_found", "true");
+				switch_channel_set_variable(member_channel, "cc_agent_uuid", agent_uuid);
+			}
 
 		if (switch_true(switch_channel_get_variable(member_channel, SWITCH_BYPASS_MEDIA_AFTER_BRIDGE_VARIABLE)) || switch_true(switch_channel_get_variable(agent_channel, SWITCH_BYPASS_MEDIA_AFTER_BRIDGE_VARIABLE))) {
 			switch_channel_set_flag(member_channel, CF_BYPASS_MEDIA_AFTER_BRIDGE);
 		}
 
-		if (switch_ivr_uuid_bridge(h->member_session_uuid, switch_core_session_get_uuid(agent_session)) != SWITCH_STATUS_SUCCESS) {
-			bridged = 0;
-		}
+			if (conference_mode) {
+				char *agent_destination;
 
-		if (bridged && (switch_channel_wait_for_flag(agent_channel, CF_BRIDGED, SWITCH_TRUE, 3000, NULL) != SWITCH_STATUS_SUCCESS)) {
-			bridged = 0;
-		}
+				if (!strcasecmp(h->agent_type, CC_AGENT_TYPE_UUID_STANDBY)) {
+					switch_channel_set_variable(agent_channel, "hangup_after_conference", "false");
+					agent_destination = switch_core_session_sprintf(agent_session,
+						"conference:%s@%s,transfer:agent_standby XML telvoxcs", conference_ctx->room, TV_CC_CONF_PROFILE);
+				} else {
+					agent_destination = switch_core_session_sprintf(agent_session,
+						"conference:%s@%s,hangup:NORMAL_CLEARING", conference_ctx->room, TV_CC_CONF_PROFILE);
+				}
+
+				if (switch_ivr_session_transfer(agent_session, agent_destination, "inline", NULL) != SWITCH_STATUS_SUCCESS ||
+					!tv_cc_wait_for_conference_member(agent_channel, conference_ctx, &conference_ctx->agent_member_id,
+												 TV_CC_CONF_ADMISSION_TIMEOUT_MS)) {
+					bridged = 0;
+					conference_failure = "agent-conference-admission-failed";
+				} else {
+					tv_cc_conference_set_state(conference_ctx, TV_CC_CONF_MEMBER_REQUESTED, NULL);
+					switch_channel_set_flag_value(member_channel, CF_BREAK, 2);
+					if (!tv_cc_wait_for_conference_member(member_channel, conference_ctx, &conference_ctx->member_member_id,
+													 TV_CC_CONF_ADMISSION_TIMEOUT_MS)) {
+						bridged = 0;
+						conference_failure = "member-conference-admission-failed";
+					}
+				}
+
+				if (bridged && !tv_cc_channel_in_conference(agent_channel, conference_ctx, NULL)) {
+					bridged = 0;
+					conference_failure = "agent-left-during-member-admission";
+				}
+				if (!bridged) {
+					/* Transfer may still be pending and no member id may exist.
+					 * A room kick alone cannot cancel that future admission.
+					 * This is a terminal infrastructure failure, not no-answer
+					 * or a safe retry. Down channels cannot join a room later. */
+					if (tv_cc_owns_generation(agent_channel, conference_ctx)) {
+						switch_channel_hangup(agent_channel, SWITCH_CAUSE_NORMAL_TEMPORARY_FAILURE);
+					}
+					if (tv_cc_owns_generation(member_channel, conference_ctx)) {
+						switch_channel_hangup(member_channel, SWITCH_CAUSE_NORMAL_TEMPORARY_FAILURE);
+					}
+					/* Publish only after compensation; the member thread must
+					 * not release its generation before the guarded close. */
+					tv_cc_conference_set_state(conference_ctx, TV_CC_CONF_FAILED, conference_failure);
+					tv_cc_conference_kick(conference_ctx, conference_ctx->member_member_id);
+					tv_cc_conference_kick(conference_ctx, conference_ctx->agent_member_id);
+					switch_channel_set_variable(agent_channel, "cc_agent_bridged", "false");
+					switch_channel_set_variable(member_channel, "cc_agent_bridged", "false");
+					switch_channel_clear_app_flag_key(CC_APP_KEY, member_channel, CC_APP_AGENT_CONNECTING);
+					sql = switch_mprintf("UPDATE members SET state = '%q', serving_agent = '', serving_system = '' WHERE uuid = '%q' AND instance_id = '%q'",
+						cc_member_state2str(CC_MEMBER_STATE_ABANDONED), h->member_uuid, globals.cc_instance_id);
+					cc_execute_sql(NULL, sql, NULL);
+					switch_safe_free(sql);
+					if (!strcasecmp(h->agent_type, CC_AGENT_TYPE_UUID_STANDBY)) {
+						standby_returned = tv_cc_wait_for_standby_return(agent_channel, TV_CC_CONF_RETURN_TIMEOUT_MS);
+					}
+					tv_cc_conference_clear_agent_generation(agent_channel, conference_ctx);
+					if (switch_event_create_subclass(&event, SWITCH_EVENT_CUSTOM, CALLCENTER_EVENT) == SWITCH_STATUS_SUCCESS) {
+						switch_event_add_header_string(event, SWITCH_STACK_BOTTOM, "CC-Queue", h->queue_name);
+						switch_event_add_header_string(event, SWITCH_STACK_BOTTOM, "CC-Action", "bridge-agent-fail");
+						switch_event_add_header_string(event, SWITCH_STACK_BOTTOM, "CC-Hangup-Cause", switch_channel_cause2str(SWITCH_CAUSE_DESTINATION_OUT_OF_ORDER));
+						switch_event_add_header_string(event, SWITCH_STACK_BOTTOM, "CC-Agent", h->agent_name);
+						switch_event_add_header_string(event, SWITCH_STACK_BOTTOM, "CC-Agent-System", h->agent_system);
+						switch_event_add_header_string(event, SWITCH_STACK_BOTTOM, "CC-Agent-UUID", agent_uuid);
+						switch_event_add_header_string(event, SWITCH_STACK_BOTTOM, "CC-Member-UUID", h->member_uuid);
+						switch_event_add_header_string(event, SWITCH_STACK_BOTTOM, "CC-Member-Session-UUID", h->member_session_uuid);
+						tv_cc_conference_add_event_headers(event, conference_ctx);
+						switch_event_fire(&event);
+					}
+					if (!standby_returned) {
+						cc_agent_update("status", cc_agent_status2str(CC_AGENT_STATUS_LOGGED_OUT), h->agent_name);
+						cc_agent_update("uuid", "", h->agent_name);
+					}
+					goto done;
+				}
+				switch_channel_set_variable(member_channel, "cc_agent_found", "true");
+				switch_channel_set_variable(member_channel, "cc_agent_uuid", agent_uuid);
+				switch_channel_set_variable(member_channel, "cc_agent_bridged", "true");
+				switch_channel_set_variable(agent_channel, "cc_agent_bridged", "true");
+				tv_cc_commit_connected(member_channel, agent_channel, conference_ctx);
+			} else {
+				if (switch_ivr_uuid_bridge(h->member_session_uuid, switch_core_session_get_uuid(agent_session)) != SWITCH_STATUS_SUCCESS) {
+					bridged = 0;
+				}
+
+				if (bridged && (switch_channel_wait_for_flag(agent_channel, CF_BRIDGED, SWITCH_TRUE, 3000, NULL) != SWITCH_STATUS_SUCCESS)) {
+					bridged = 0;
+				}
+			}
 
 		if (!bridged && !switch_channel_up(member_channel)) {
 			switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(member_session), SWITCH_LOG_DEBUG, "Failed to bridge, member \"%s\" <%s> has gone just before we called agent %s\n",
@@ -2011,9 +2589,29 @@ static void *SWITCH_THREAD_FUNC outbound_agent_thread_run(switch_thread_t *threa
 			sql = switch_mprintf("UPDATE members SET state = 'Waiting' WHERE uuid = '%q' AND instance_id = '%q'", h->member_uuid, globals.cc_instance_id);
 			cc_execute_sql(NULL, sql, NULL);
 			switch_safe_free(sql);
-		} else {
-			bridged = 1;
-			switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(member_session), SWITCH_LOG_DEBUG, "Member \"%s\" %s is bridged to agent %s\n",
+			} else {
+				bridged = 1;
+				if (conference_mode && switch_event_create_subclass(&event, SWITCH_EVENT_CUSTOM, CALLCENTER_EVENT) == SWITCH_STATUS_SUCCESS) {
+					switch_caller_profile_t *member_profile = switch_channel_get_caller_profile(member_channel);
+					const char *member_dnis = member_profile ? member_profile->rdnis : NULL;
+					switch_channel_event_set_data(agent_channel, event);
+					switch_event_add_header_string(event, SWITCH_STACK_BOTTOM, "CC-Queue", h->queue_name);
+					switch_event_add_header_string(event, SWITCH_STACK_BOTTOM, "CC-Action", "bridge-agent-start");
+					switch_event_add_header_string(event, SWITCH_STACK_BOTTOM, "CC-Agent", h->agent_name);
+					switch_event_add_header_string(event, SWITCH_STACK_BOTTOM, "CC-Agent-System", h->agent_system);
+					switch_event_add_header_string(event, SWITCH_STACK_BOTTOM, "CC-Agent-UUID", agent_uuid);
+					switch_event_add_header(event, SWITCH_STACK_BOTTOM, "CC-Agent-Called-Time", "%" SWITCH_TIME_T_FMT, t_agent_called);
+					switch_event_add_header(event, SWITCH_STACK_BOTTOM, "CC-Agent-Answered-Time", "%" SWITCH_TIME_T_FMT, t_agent_answered);
+					switch_event_add_header(event, SWITCH_STACK_BOTTOM, "CC-Member-Joined-Time", "%" SWITCH_TIME_T_FMT, t_member_called);
+					switch_event_add_header_string(event, SWITCH_STACK_BOTTOM, "CC-Member-UUID", h->member_uuid);
+					switch_event_add_header_string(event, SWITCH_STACK_BOTTOM, "CC-Member-Session-UUID", h->member_session_uuid);
+					switch_event_add_header_string(event, SWITCH_STACK_BOTTOM, "CC-Member-CID-Name", h->member_cid_name);
+					switch_event_add_header_string(event, SWITCH_STACK_BOTTOM, "CC-Member-CID-Number", h->member_cid_number);
+					switch_event_add_header_string(event, SWITCH_STACK_BOTTOM, "CC-Member-DNIS", switch_str_nil(member_dnis));
+					tv_cc_conference_add_event_headers(event, conference_ctx);
+					switch_event_fire(&event);
+				}
+				switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(member_session), SWITCH_LOG_DEBUG, "Member \"%s\" %s is bridged to agent %s\n",
 										   h->member_cid_name, h->member_cid_number, h->agent_name);
 
 			switch_channel_set_variable(member_channel, "cc_agent_bridged", "true");
@@ -2043,21 +2641,50 @@ static void *SWITCH_THREAD_FUNC outbound_agent_thread_run(switch_thread_t *threa
 
 		}
 		switch_channel_clear_app_flag_key(CC_APP_KEY, member_channel, CC_APP_AGENT_CONNECTING);
-		/* Wait until the agent hangup.  This will quit also if the agent transfer the call or callcenter_break is used*/
-		while(bridged && switch_channel_up(agent_channel) && globals.running) {
-			if (!strcasecmp(h->agent_type, CC_AGENT_TYPE_UUID_STANDBY)) {
-				if (!switch_channel_test_flag(agent_channel, CF_BRIDGED)) {
-					break;
+			/* Wait until the agent hangup.  This will quit also if the agent transfer the call or callcenter_break is used*/
+			while(bridged && switch_channel_up(agent_channel) && globals.running) {
+				if (conference_mode) {
+					if (!tv_cc_channel_in_conference(agent_channel, conference_ctx, NULL)) {
+						break;
+					}
+				} else if (!strcasecmp(h->agent_type, CC_AGENT_TYPE_UUID_STANDBY)) {
+					if (!switch_channel_test_flag(agent_channel, CF_BRIDGED)) {
+						break;
 				}
 			}
-			if (switch_channel_test_app_flag_key(CC_APP_KEY, agent_channel, CC_APP_SHOULD_BREAK)) {
-				switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(agent_session), SWITCH_LOG_DEBUG, "callcenter_break requested at agent channel, releasing agent %s\n", h->agent_name);
-				switch_channel_clear_app_flag_key(CC_APP_KEY, agent_channel, CC_APP_SHOULD_BREAK);
-				break;
+				if (switch_channel_test_app_flag_key(CC_APP_KEY, agent_channel, CC_APP_SHOULD_BREAK)) {
+					switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(agent_session), SWITCH_LOG_DEBUG, "callcenter_break requested at agent channel, releasing agent %s\n", h->agent_name);
+					switch_channel_clear_app_flag_key(CC_APP_KEY, agent_channel, CC_APP_SHOULD_BREAK);
+					if (conference_mode) {
+						tv_cc_conference_kick(conference_ctx, conference_ctx->agent_member_id);
+					}
+					break;
+				}
+				switch_yield(100000);
 			}
-			switch_yield(100000);
-		}
-		tiers_state = CC_TIER_STATE_READY;
+			if (conference_mode) {
+				tv_cc_conference_set_state(conference_ctx, TV_CC_CONF_ENDED, NULL);
+				/* A normal agent-first hangup must also release the customer.
+				 * A customer already transferred out is outside this generation.
+				 * A verified successor can intentionally keep this room alive. */
+				if (tv_cc_owns_generation(member_channel, conference_ctx) &&
+					tv_cc_channel_in_conference(member_channel, conference_ctx, NULL) &&
+					!tv_cc_successor_admitted(agent_channel, member_channel, conference_ctx)) {
+					tv_cc_conference_kick(conference_ctx, conference_ctx->member_member_id);
+				}
+				if (!strcasecmp(h->agent_type, CC_AGENT_TYPE_UUID_STANDBY)) {
+					standby_returned = tv_cc_wait_for_standby_return(agent_channel, TV_CC_CONF_RETURN_TIMEOUT_MS);
+					if (!standby_returned) {
+						if (tv_cc_owns_generation(agent_channel, conference_ctx)) {
+							switch_channel_hangup(agent_channel, SWITCH_CAUSE_NORMAL_TEMPORARY_FAILURE);
+						}
+						cc_agent_update("status", cc_agent_status2str(CC_AGENT_STATUS_LOGGED_OUT), h->agent_name);
+						cc_agent_update("uuid", "", h->agent_name);
+					}
+				}
+				tv_cc_conference_clear_agent_generation(agent_channel, conference_ctx);
+			}
+			tiers_state = CC_TIER_STATE_READY;
 
 		if (switch_event_create_subclass(&event, SWITCH_EVENT_CUSTOM, CALLCENTER_EVENT) == SWITCH_STATUS_SUCCESS) {
 			switch_channel_event_set_data(agent_channel, event);
@@ -2074,9 +2701,13 @@ static void *SWITCH_THREAD_FUNC outbound_agent_thread_run(switch_thread_t *threa
 			switch_event_add_header(event, SWITCH_STACK_BOTTOM, "CC-Bridge-Terminated-Time", "%" SWITCH_TIME_T_FMT, local_epoch_time_now(NULL));
 			switch_event_add_header_string(event, SWITCH_STACK_BOTTOM, "CC-Member-UUID", h->member_uuid);
 			switch_event_add_header_string(event, SWITCH_STACK_BOTTOM, "CC-Member-Session-UUID", h->member_session_uuid);
-			switch_event_add_header_string(event, SWITCH_STACK_BOTTOM, "CC-Member-CID-Name", h->member_cid_name);
-			switch_event_add_header_string(event, SWITCH_STACK_BOTTOM, "CC-Member-CID-Number", h->member_cid_number);
-			switch_event_fire(&event);
+				switch_event_add_header_string(event, SWITCH_STACK_BOTTOM, "CC-Member-CID-Name", h->member_cid_name);
+				switch_event_add_header_string(event, SWITCH_STACK_BOTTOM, "CC-Member-CID-Number", h->member_cid_number);
+				tv_cc_conference_add_event_headers(event, conference_ctx);
+				if (conference_mode && !strcasecmp(h->agent_type, CC_AGENT_TYPE_UUID_STANDBY)) {
+					switch_event_add_header_string(event, SWITCH_STACK_BOTTOM, "CC-Standby-Returned", standby_returned ? "true" : "false");
+				}
+				switch_event_fire(&event);
 		}
 		if (bridged) {
 			/* for xml_cdr needs */
@@ -2117,9 +2748,10 @@ static void *SWITCH_THREAD_FUNC outbound_agent_thread_run(switch_thread_t *threa
 				switch_event_add_header_string(event, SWITCH_STACK_BOTTOM, "CC-Member-Session-UUID",
 											   h->member_session_uuid);
 				switch_event_add_header_string(event, SWITCH_STACK_BOTTOM, "CC-Member-CID-Name", h->member_cid_name);
-				switch_event_add_header_string(event, SWITCH_STACK_BOTTOM, "CC-Member-CID-Number",
+					switch_event_add_header_string(event, SWITCH_STACK_BOTTOM, "CC-Member-CID-Number",
 											   h->member_cid_number);
-				switch_event_fire(&event);
+					tv_cc_conference_add_event_headers(event, conference_ctx);
+					switch_event_fire(&event);
 			}
 		}
 
@@ -2298,6 +2930,11 @@ static int agents_callback(void *pArg, int argc, char **argv, char **columnNames
 	const char *agent_external_calls_count = argv[18];
 
 	switch_bool_t contact_agent = SWITCH_TRUE;
+
+	/* Persisted active claims remain excluded even if another writer altered state. */
+	switch_mutex_lock(globals.mutex);
+	if (tv_cc_claim_active_locked(agent_name)) { switch_mutex_unlock(globals.mutex); return 0; }
+	switch_mutex_unlock(globals.mutex);
 
 	cbt->agent_found = SWITCH_TRUE;
 
@@ -2865,6 +3502,16 @@ void *SWITCH_THREAD_FUNC cc_member_thread_run(switch_thread_t *thread, void *obj
 			switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(member_session), SWITCH_LOG_WARNING, "Queue %s not found\n", m->queue_name);
 			break;
 		}
+		{
+			tv_cc_conference_ctx_t *conference_ctx = switch_channel_get_private(member_channel, TV_CC_CONF_PRIVATE_KEY);
+			tv_cc_conference_state_t conference_state = tv_cc_conference_state(conference_ctx);
+			if (conference_state != TV_CC_CONF_NONE && conference_state != TV_CC_CONF_FAILED) {
+				/* Admission is bounded by the offer thread; an established room is no longer queue wait time. */
+				queue_rwunlock(queue);
+				switch_yield(500000);
+				continue;
+			}
+		}
 		/* Make the Caller Leave if he went over his max wait time */
 		if (queue->max_wait_time > 0 && queue->max_wait_time <=  time_now - m->t_member_called) {
 			/* timeout reached, check if we're originating at this time and give caller a one more chance */
@@ -2875,6 +3522,17 @@ void *SWITCH_THREAD_FUNC cc_member_thread_run(switch_thread_t *thread, void *obj
 						break;
 					}
 					switch_cond_next();
+				}
+			}
+			{
+				tv_cc_conference_ctx_t *ctx = switch_channel_get_private(member_channel, TV_CC_CONF_PRIVATE_KEY);
+				tv_cc_conference_state_t state = tv_cc_conference_state(ctx);
+				/* Admission may have completed while waiting for CONNECTING.
+				 * Re-evaluate after that wait; CF_BRIDGED is not its state. */
+				if (state != TV_CC_CONF_NONE && state != TV_CC_CONF_FAILED) {
+					queue_rwunlock(queue);
+					switch_yield(500000);
+					continue;
 				}
 			}
 			if (!switch_channel_test_flag(member_channel, CF_BRIDGED)) {
@@ -3011,6 +3669,7 @@ SWITCH_STANDARD_APP(callcenter_function)
 	switch_bool_t agent_found = SWITCH_FALSE;
 	switch_bool_t moh_valid = SWITCH_TRUE;
 	const char *p;
+	tv_cc_conference_ctx_t *conference_ctx = NULL;
 
 	if (!zstr(data)) {
 		mydata = switch_core_session_strdup(member_session, data);
@@ -3188,12 +3847,43 @@ SWITCH_STANDARD_APP(callcenter_function)
 	while (switch_channel_ready(member_channel)) {
 		switch_input_args_t args = { 0 };
 		struct moh_dtmf_helper ht;
+		tv_cc_conference_state_t conference_state;
 
 		ht.exit_keys = switch_channel_get_variable(member_channel, "cc_exit_keys");
 		ht.dtmf = '\0';
 		args.input_callback = moh_on_dtmf;
 		args.buf = (void *) &ht;
 		args.buflen = sizeof(h);
+
+		conference_ctx = switch_channel_get_private(member_channel, TV_CC_CONF_PRIVATE_KEY);
+		conference_state = tv_cc_conference_state(conference_ctx);
+		if (conference_ctx && conference_state == TV_CC_CONF_MEMBER_REQUESTED) {
+			char *conference_arg = switch_core_session_sprintf(member_session, "%s@%s+flags{endconf}",
+													 conference_ctx->room, TV_CC_CONF_PROFILE);
+			uint32_t decision_waited = 0;
+
+			tv_cc_conference_set_state(conference_ctx, TV_CC_CONF_MEMBER_JOINING, NULL);
+			switch_channel_clear_flag(member_channel, CF_BREAK);
+			switch_core_session_execute_application(member_session, "conference", conference_arg);
+
+			/* A rejected join can return before the offer thread observes it. */
+			while (switch_channel_up(member_channel) && decision_waited < TV_CC_CONF_ADMISSION_TIMEOUT_MS + 250) {
+				conference_state = tv_cc_conference_state(conference_ctx);
+				if (conference_state == TV_CC_CONF_ACTIVE || conference_state == TV_CC_CONF_FAILED || conference_state == TV_CC_CONF_ENDED) break;
+				switch_yield(10000);
+				decision_waited += 10;
+			}
+			conference_state = tv_cc_conference_state(conference_ctx);
+			if ((conference_state == TV_CC_CONF_FAILED ||
+				 decision_waited >= TV_CC_CONF_ADMISSION_TIMEOUT_MS + 250) &&
+				tv_cc_owns_generation(member_channel, conference_ctx)) {
+				/* This thread closes its own failed admission before releasing
+				 * private state, even if the offer worker has not resumed yet. */
+				switch_channel_hangup(member_channel, SWITCH_CAUSE_NORMAL_TEMPORARY_FAILURE);
+				tv_cc_conference_set_state(conference_ctx, TV_CC_CONF_FAILED, "member-admission-decision-failed");
+			}
+			break;
+		}
 
 		/* If the bridge didn't break the loop, break out now */
 		if ((p = switch_channel_get_variable(member_channel, "cc_agent_bridged")) && (agent_found = switch_true(p))) {
@@ -3258,7 +3948,9 @@ SWITCH_STANDARD_APP(callcenter_function)
 	switch_channel_set_variable(member_channel, "cc_agent_found", NULL);
 
 	/* Canceled for some reason */
-	if (!switch_channel_up(member_channel) || h->member_cancel_reason != CC_MEMBER_CANCEL_REASON_NONE) {
+	if ((!switch_channel_up(member_channel) && !(conference_ctx &&
+			(tv_cc_conference_state(conference_ctx) == TV_CC_CONF_ACTIVE || tv_cc_conference_state(conference_ctx) == TV_CC_CONF_ENDED))) ||
+		h->member_cancel_reason != CC_MEMBER_CANCEL_REASON_NONE) {
 		switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(member_session), SWITCH_LOG_DEBUG, "Member %s <%s> abandoned waiting in queue %s\n", switch_str_nil(switch_channel_get_variable(member_channel, "caller_id_name")), switch_str_nil(switch_channel_get_variable(member_channel, "caller_id_number")), queue_name);
 
 		/* Update member state */
@@ -3310,6 +4002,11 @@ SWITCH_STANDARD_APP(callcenter_function)
 			queue_rwunlock(queue);
 		}
 
+	}
+	if (conference_ctx) {
+		if (switch_channel_get_private(member_channel, TV_CC_CONF_PRIVATE_KEY) == conference_ctx) {
+			switch_channel_set_private(member_channel, TV_CC_CONF_PRIVATE_KEY, NULL);
+		}
 	}
 
 	/* Send Event with queue count */
@@ -4016,6 +4713,91 @@ done:
 	return SWITCH_STATUS_SUCCESS;
 }
 
+#define TV_CC_CLAIM_SYNTAX "callcenter_claim claim|release <agent_name> <token-uuid> | callcenter_claim status <agent_name>"
+
+static void tv_cc_claim_reply(switch_stream_handle_t *stream, const char *text) { stream->write_function(stream, "%s\n", text); }
+static void tv_cc_claim_json(switch_stream_handle_t *stream, const char *status, const char *token, const char *saved, const char *claim_state, const char *state)
+{
+	stream->write_function(stream, "+OK {\"status\":\"%s\",\"token\":%s%s%s,\"saved_state\":%s%s%s,\"claim_state\":%s%s%s,\"state\":\"%s\"}\n",
+		status, token ? "\"" : "", token ? token : "null", token ? "\"" : "",
+		saved ? "\"" : "", saved ? saved : "null", saved ? "\"" : "",
+		claim_state ? "\"" : "", claim_state ? claim_state : "null", claim_state ? "\"" : "", state ? state : "Unknown");
+}
+
+SWITCH_STANDARD_API(tv_cc_claim_api_function)
+{
+	char *copy = NULL, *argv[4] = { 0 };
+	int argc, affected = 0;
+	const char *action, *agent, *token_arg = NULL;
+	char token[SWITCH_UUID_FORMATTED_LENGTH + 1];
+	char released_state[256] = "";
+	switch_cache_db_handle_t *dbh = NULL;
+	tv_cc_claim_row_t journal;
+	tv_cc_claim_agent_row_t row;
+	tv_cc_claim_t *active;
+	if (!globals.running || !globals.global_database_lock) { tv_cc_claim_reply(stream, "-ERR global_database_lock_required"); return SWITCH_STATUS_SUCCESS; }
+	if (zstr(cmd)) { tv_cc_claim_reply(stream, "-ERR invalid_arguments"); return SWITCH_STATUS_SUCCESS; }
+	copy = strdup(cmd); argc = switch_separate_string(copy, ' ', argv, 4);
+	if (argc == 1 && !strcasecmp(argv[0], "version")) { stream->write_function(stream, "+OK {\"protocol\":1,\"persistent\":true,\"global_database_lock\":true}\n"); goto done; }
+	if (argc < 2) { tv_cc_claim_reply(stream, "-ERR invalid_arguments"); goto done; }
+	action = argv[0]; agent = argv[1];
+	if (!tv_cc_claim_agent_name(agent)) { tv_cc_claim_reply(stream, "-ERR invalid_agent"); goto done; }
+	if (strcasecmp(action, "status")) { if (argc != 3) { tv_cc_claim_reply(stream, "-ERR invalid_arguments"); goto done; } token_arg = argv[2]; if (!tv_cc_claim_token(token_arg, token)) { tv_cc_claim_reply(stream, "-ERR invalid_token"); goto done; } }
+	else if (argc != 2) { tv_cc_claim_reply(stream, "-ERR invalid_arguments"); goto done; }
+	switch_mutex_lock(globals.mutex);
+	if (!(dbh = cc_get_db_handle())) { tv_cc_claim_reply(stream, "-ERR claim_state_unknown"); goto unlock; }
+	if (!tv_cc_claim_query_row(dbh, agent, &journal) || !tv_cc_claim_query_agent(dbh, agent, &row) || !row.found) { tv_cc_claim_reply(stream, "-ERR claim_state_unknown"); goto unlock; }
+	active = tv_cc_claim_find_locked(agent);
+	if (!strcasecmp(action, "status")) {
+		if (journal.found && (!strcasecmp(journal.claim_state, "active") || !strcasecmp(journal.claim_state, "releasing"))) {
+			if (!active || active->inconsistent) tv_cc_claim_json(stream, "inconsistent", active ? active->token : journal.token, journal.saved_state, journal.claim_state, row.state);
+			else tv_cc_claim_json(stream, "active", active->token, active->saved_state, journal.claim_state, row.state);
+		} else if (active) tv_cc_claim_json(stream, "inconsistent", active->token, active->saved_state, "unknown", row.state);
+		else if (journal.found && !strcasecmp(journal.claim_state, "released")) tv_cc_claim_json(stream, "released", journal.token, journal.saved_state, "released", row.state); else tv_cc_claim_json(stream, "free", NULL, NULL, NULL, row.state);
+		goto unlock;
+	}
+	if (!strcasecmp(action, "claim")) {
+		if (journal.found && !strcasecmp(journal.claim_state, "active")) {
+			if (!strcmp(journal.token, token) && active && !active->inconsistent && !strcasecmp(row.state, "Reserved") && row.external_count == 0) tv_cc_claim_json(stream, "active", token, active->saved_state, "active", "Reserved");
+			else tv_cc_claim_reply(stream, !strcmp(journal.token, token) ? "-ERR claim_state_unknown" : "-ERR claim_conflict");
+			goto unlock;
+		}
+		if (journal.found && !strcasecmp(journal.claim_state, "released") && !strcmp(journal.token, token)) { tv_cc_claim_reply(stream, "-ERR claim_completed"); goto unlock; }
+		if (journal.found && !strcasecmp(journal.claim_state, "releasing")) { tv_cc_claim_reply(stream, !strcmp(journal.token, token) ? "-ERR claim_state_unknown" : "-ERR claim_conflict"); goto unlock; }
+		if (active && strcmp(active->token, token)) { tv_cc_claim_reply(stream, "-ERR claim_conflict"); goto unlock; }
+		if (active && journal.found && !strcasecmp(journal.claim_state, "released")) { tv_cc_claim_reply(stream, "-ERR claim_state_unknown"); goto unlock; }
+		if (!(!strcasecmp(row.state, "Idle") || !strcasecmp(row.state, "Waiting")) || row.external_count != 0) { tv_cc_claim_reply(stream, "-ERR agent_not_claimable"); goto unlock; }
+		if (!tv_cc_claim_add_locked(agent, token, row.state, SWITCH_TRUE)) { tv_cc_claim_reply(stream, "-ERR claim_state_unknown"); goto unlock; }
+		if (journal.found) {
+			if (!tv_cc_claim_exec(dbh, switch_mprintf("UPDATE telvox_agent_claims SET token='%q',saved_state='%q',claim_state='active' WHERE agent='%q' AND claim_state='released'", token,row.state,agent), &affected) || affected != 1) { tv_cc_claim_reply(stream,"-ERR claim_state_unknown"); goto unlock; }
+		} else if (!tv_cc_claim_exec(dbh, switch_mprintf("INSERT INTO telvox_agent_claims(agent,token,saved_state,claim_state) VALUES('%q','%q','%q','active')",agent,token,row.state), &affected) || affected != 1) { tv_cc_claim_reply(stream,"-ERR claim_state_unknown"); goto unlock; }
+		active = tv_cc_claim_find_locked(agent);
+		if (tv_cc_claim_reserve_locked(dbh, agent, active)) tv_cc_claim_json(stream, "claimed", token, active->saved_state, "active", "Reserved");
+		else tv_cc_claim_reply(stream, "-ERR claim_state_unknown");
+		goto unlock;
+	}
+	if (strcasecmp(action, "release")) { tv_cc_claim_reply(stream, "-ERR invalid_arguments"); goto unlock; }
+	if (journal.found && !strcasecmp(journal.claim_state, "released") && !strcmp(journal.token, token)) {
+		if (active && strcmp(active->token, token)) { tv_cc_claim_json(stream, "inconsistent", active->token, active->saved_state, "unknown", row.state); goto unlock; }
+		if (active) tv_cc_claim_remove_locked(agent);
+		tv_cc_claim_json(stream, "released", token, journal.saved_state, "released", row.state); goto unlock;
+	}
+	if (!journal.found || strcmp(journal.token, token) || !active || strcmp(active->token, token)) { tv_cc_claim_reply(stream, "-ERR release_not_owner"); goto unlock; }
+	if (!strcasecmp(journal.claim_state, "active")) {
+		if (!tv_cc_claim_exec(dbh, switch_mprintf("UPDATE telvox_agent_claims SET claim_state='releasing' WHERE agent='%q' AND token='%q' AND claim_state='active'",agent,token), &affected) || affected != 1 || !tv_cc_claim_query_row(dbh,agent,&journal) || !journal.found || strcasecmp(journal.claim_state,"releasing") || strcmp(journal.token,token)) { tv_cc_claim_reply(stream,"-ERR release_state_unknown"); goto unlock; }
+	} else if (strcasecmp(journal.claim_state, "releasing")) { tv_cc_claim_reply(stream, "-ERR release_not_owner"); goto unlock; }
+	/* A retry may see Reserved before phase 2 or saved_state after it; no other state is owned. */
+	if (!strcasecmp(row.state, "Reserved")) {
+		if (!tv_cc_claim_exec(dbh, switch_mprintf("UPDATE agents SET state='%q' WHERE name='%q' AND state='Reserved' AND external_calls_count=0",active->saved_state,agent), &affected) || affected != 1 || !tv_cc_claim_query_agent(dbh,agent,&row) || !row.found || strcasecmp(row.state,active->saved_state)) { tv_cc_claim_reply(stream,"-ERR release_state_unknown"); goto unlock; }
+	} else if (strcasecmp(row.state, active->saved_state) || row.external_count != 0) { tv_cc_claim_reply(stream, "-ERR release_state_unknown"); goto unlock; }
+	if (!tv_cc_claim_exec(dbh, switch_mprintf("UPDATE telvox_agent_claims SET claim_state='released' WHERE agent='%q' AND token='%q' AND claim_state='releasing'",agent,token), &affected) || affected != 1 || !tv_cc_claim_query_row(dbh,agent,&journal) || !journal.found || strcasecmp(journal.claim_state,"released") || strcmp(journal.token,token)) { tv_cc_claim_reply(stream,"-ERR release_state_unknown"); goto unlock; }
+	switch_copy_string(released_state, active->saved_state, sizeof(released_state)); tv_cc_claim_remove_locked(agent); tv_cc_claim_json(stream, "released", token, released_state, "released", row.state); goto unlock;
+unlock:
+	switch_cache_db_release_db_handle(&dbh); switch_mutex_unlock(globals.mutex);
+done:
+	switch_safe_free(copy); return SWITCH_STATUS_SUCCESS;
+}
+
 SWITCH_STANDARD_API(cc_break_api_function)
 {
 	char *argv[2] = { 0 };
@@ -4226,6 +5008,10 @@ SWITCH_MODULE_LOAD_FUNCTION(mod_callcenter_load)
 		switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_ERROR, "Couldn't register subclass %s!\n", CALLCENTER_EVENT);
 		return SWITCH_STATUS_TERM;
 	}
+	if (switch_event_reserve_subclass(TV_CONVERSATION_EVENT) != SWITCH_STATUS_SUCCESS) {
+		switch_event_free_subclass(CALLCENTER_EVENT);
+		return SWITCH_STATUS_TERM;
+	}
 	
 	
 	memset(&globals, 0, sizeof(globals));
@@ -4235,17 +5021,31 @@ SWITCH_MODULE_LOAD_FUNCTION(mod_callcenter_load)
 	if (switch_event_bind_removable(modname, SWITCH_EVENT_PRESENCE_PROBE, SWITCH_EVENT_SUBCLASS_ANY,
 									cc_presence_event_handler, NULL, &globals.node) != SWITCH_STATUS_SUCCESS) {
 		switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_ERROR, "Failed to subscribe for presence events!\n");
+		switch_event_free_subclass(TV_CONVERSATION_EVENT);
+		switch_event_free_subclass(CALLCENTER_EVENT);
 		return SWITCH_STATUS_GENERR;
 	}
 
 	switch_core_hash_init(&globals.queue_hash);
+	switch_core_hash_init(&globals.claim_hash);
 	switch_mutex_init(&globals.mutex, SWITCH_MUTEX_NESTED, globals.pool);
 
 	if ((status = load_config(pool)) != SWITCH_STATUS_SUCCESS) {
 		switch_event_unbind(&globals.node);
 		switch_event_free_subclass(CALLCENTER_EVENT);
+		switch_event_free_subclass(TV_CONVERSATION_EVENT);
+		switch_mutex_lock(globals.mutex); tv_cc_claim_destroy_locked(); switch_mutex_unlock(globals.mutex);
 		switch_core_hash_destroy(&globals.queue_hash);
 		return status;
+	}
+
+	if (!tv_cc_claim_bootstrap()) {
+		switch_event_unbind(&globals.node);
+		switch_event_free_subclass(CALLCENTER_EVENT);
+		switch_event_free_subclass(TV_CONVERSATION_EVENT);
+		switch_mutex_lock(globals.mutex); tv_cc_claim_destroy_locked(); switch_mutex_unlock(globals.mutex);
+		switch_core_hash_destroy(&globals.queue_hash);
+		return SWITCH_STATUS_GENERR;
 	}
 
 	switch_mutex_lock(globals.mutex);
@@ -4263,6 +5063,7 @@ SWITCH_MODULE_LOAD_FUNCTION(mod_callcenter_load)
 	SWITCH_ADD_APP(app_interface, "callcenter_track", "CallCenter Track Call", "Track external mod_callcenter calls to avoid place new calls", callcenter_track, CC_USAGE, SAF_SUPPORT_NOMEDIA);
 	SWITCH_ADD_API(api_interface, "callcenter_config", "Config of callcenter", cc_config_api_function, CC_CONFIG_API_SYNTAX);
 	SWITCH_ADD_API(api_interface, "callcenter_break", "Stop watching an uuid and release agent", cc_break_api_function, "callcenter_break agent <uuid>");
+	SWITCH_ADD_API(api_interface, "callcenter_claim", "Durable native agent reservation", tv_cc_claim_api_function, TV_CC_CLAIM_SYNTAX);
 
 	SWITCH_ADD_JSON_API(json_api_interface, "callcenter_config", "JSON Callcenter API", json_callcenter_config_function, "");
 
@@ -4321,6 +5122,7 @@ SWITCH_MODULE_SHUTDOWN_FUNCTION(mod_callcenter_shutdown)
 
 	switch_event_free_subclass(CALLCENTER_EVENT);
 	switch_event_unbind(&globals.node);
+	switch_event_free_subclass(TV_CONVERSATION_EVENT);
 
 	switch_mutex_lock(globals.mutex);
 	if (globals.running == 1) {
@@ -4336,6 +5138,7 @@ SWITCH_MODULE_SHUTDOWN_FUNCTION(mod_callcenter_shutdown)
 	}
 
 	switch_mutex_lock(globals.mutex);
+	tv_cc_claim_destroy_locked();
 	while ((hi = switch_core_hash_first_iter( globals.queue_hash, hi))) {
 		switch_core_hash_this(hi, &key, &keylen, &val);
 		queue = (cc_queue_t *) val;
