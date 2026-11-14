@@ -41,7 +41,28 @@
  */
 #include <mod_conference.h>
 
-void conference_record_launch_thread(conference_obj_t *conference, char *path, int canvas_id, switch_bool_t autorec)
+static switch_bool_t conference_record_view_anchor_ready(conference_obj_t *conference, uint32_t anchor_id)
+{
+	conference_member_t *anchor;
+	switch_bool_t ready = SWITCH_FALSE;
+
+	switch_mutex_lock(conference->mutex);
+	for (anchor = conference->members; anchor; anchor = anchor->next) {
+		if (anchor->id == anchor_id && anchor->session &&
+			!conference_utils_member_test_flag(anchor, MFLAG_NOCHANNEL) &&
+			conference_utils_member_test_flag(anchor, MFLAG_RUNNING) &&
+			conference_utils_member_test_flag(anchor, MFLAG_INTREE) &&
+			!conference_utils_member_test_flag(anchor, MFLAG_KICKED) &&
+			switch_channel_up(switch_core_session_get_channel(anchor->session))) {
+			ready = SWITCH_TRUE;
+			break;
+		}
+	}
+	switch_mutex_unlock(conference->mutex);
+	return ready;
+}
+
+void conference_record_launch_thread(conference_obj_t *conference, char *path, int canvas_id, switch_bool_t autorec, uint32_t view_anchor_id, switch_bool_t flag_mutex_locked)
 {
 	switch_thread_t *thread;
 	switch_threadattr_t *thd_attr = NULL;
@@ -64,15 +85,16 @@ void conference_record_launch_thread(conference_obj_t *conference, char *path, i
 	rec->path = switch_core_strdup(pool, path);
 	rec->pool = pool;
 	rec->autorec = autorec;
+	rec->view_anchor_id = view_anchor_id;
 
 	if (canvas_id > -1) {
 		rec->canvas_id = canvas_id;
 	}
 
-	switch_mutex_lock(conference->flag_mutex);
+	if (!flag_mutex_locked) switch_mutex_lock(conference->flag_mutex);
 	rec->next = conference->rec_node_head;
 	conference->rec_node_head = rec;
-	switch_mutex_unlock(conference->flag_mutex);
+	if (!flag_mutex_locked) switch_mutex_unlock(conference->flag_mutex);
 
 	switch_threadattr_create(&thd_attr, rec->pool);
 	switch_threadattr_detach_set(thd_attr, 1);
@@ -99,6 +121,7 @@ switch_status_t conference_record_stop(conference_obj_t *conference, switch_stre
 			}
 
 			conference_utils_member_clear_flag_locked(member, MFLAG_RUNNING);
+			if (!member->rec->stop_cause) member->rec->stop_cause = "requested";
 
 			count++;
 
@@ -125,9 +148,10 @@ switch_status_t conference_record_action(conference_obj_t *conference, char *pat
 					//switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_DEBUG,	"Action: %d\n", action);
 					switch (action)
 						{
-						case REC_ACTION_STOP:
-							conference_utils_member_clear_flag_locked(member, MFLAG_RUNNING);
-							count++;
+					case REC_ACTION_STOP:
+						conference_utils_member_clear_flag_locked(member, MFLAG_RUNNING);
+						if (!member->rec->stop_cause) member->rec->stop_cause = "requested";
+						count++;
 							break;
 						case REC_ACTION_PAUSE:
 							conference_utils_member_set_flag_locked(member, MFLAG_PAUSE_RECORDING);
@@ -154,7 +178,7 @@ void *SWITCH_THREAD_FUNC conference_record_thread_run(switch_thread_t *thread, v
 {
 	int16_t *data_buf;
 	conference_member_t smember = { 0 }, *member;
-	conference_record_t *rp, *rec = (conference_record_t *) obj;
+	conference_record_t *rp, *last = NULL, *rec = (conference_record_t *) obj;
 	conference_obj_t *conference = rec->conference;
 	uint32_t samples = switch_samples_per_packet(conference->rate, conference->interval);
 	uint32_t mux_used;
@@ -165,17 +189,20 @@ void *SWITCH_THREAD_FUNC conference_record_thread_run(switch_thread_t *thread, v
 	switch_event_t *event;
 	switch_size_t len = 0;
 	int flags = 0;
+	switch_bool_t joined = SWITCH_FALSE;
+	uint8_t record_channels = rec->view_anchor_id ? 2 : (uint8_t) conference->channels;
 	mcu_canvas_t *canvas = NULL;
 	const char *file_size = NULL;
 	const char *file_trimmed = NULL;
 	const char *file_trimmed_ms = NULL;
+	switch_status_t pre_close_status;
 
 	if (switch_thread_rwlock_tryrdlock(conference->rwlock) != SWITCH_STATUS_SUCCESS) {
 		switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_CRIT, "Read Lock Fail\n");
 		return NULL;
 	}
 
-	data_buf_len = samples * sizeof(int16_t) * conference->channels;
+	data_buf_len = samples * sizeof(int16_t) * record_channels;
 	switch_zmalloc(data_buf, data_buf_len);
 
 	switch_mutex_lock(conference_globals.hash_mutex);
@@ -217,18 +244,36 @@ void *SWITCH_THREAD_FUNC conference_record_thread_run(switch_thread_t *thread, v
 	/* Setup an audio buffer for the incoming audio */
 	if (switch_buffer_create_dynamic(&member->audio_buffer, CONF_DBLOCK_SIZE, CONF_DBUFFER_SIZE, 0) != SWITCH_STATUS_SUCCESS) {
 		switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_CRIT, "Memory Error Creating Audio Buffer!\n");
+		rec->stop_cause = "buffer-init-failed";
 		goto end;
 	}
-
 	/* Setup an audio buffer for the outgoing audio */
 	if (switch_buffer_create_dynamic(&member->mux_buffer, CONF_DBLOCK_SIZE, CONF_DBUFFER_SIZE, 0) != SWITCH_STATUS_SUCCESS) {
 		switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_CRIT, "Memory Error Creating Audio Buffer!\n");
+		rec->stop_cause = "buffer-init-failed";
 		goto end;
 	}
 
 	member->rec->fh.pre_buffer_datalen = SWITCH_DEFAULT_FILE_BUFFER_LEN;
 
 	flags = SWITCH_FILE_FLAG_WRITE | SWITCH_FILE_DATA_SHORT;
+
+	/* The API validates synchronously.  Check once more before creating a
+	 * directory or opening the file so an anchor that left in the launch race
+	 * cannot create an ambiguous recording. */
+	if (rec->view_anchor_id && !conference_record_view_anchor_ready(conference, rec->view_anchor_id)) {
+		rec->stop_cause = "anchor-not-running";
+		if (test_eflag(conference, EFLAG_RECORD) &&
+			switch_event_create_subclass(&event, SWITCH_EVENT_CUSTOM, CONF_EVENT_MAINT) == SWITCH_STATUS_SUCCESS) {
+			conference_event_add_data(conference, event);
+			switch_event_add_header_string(event, SWITCH_STACK_BOTTOM, "Action", "start-recording");
+			switch_event_add_header_string(event, SWITCH_STACK_BOTTOM, "Path", rec->path);
+			switch_event_add_header_string(event, SWITCH_STACK_BOTTOM, "Error", "Record view anchor is no longer running");
+			switch_event_add_header_string(event, SWITCH_STACK_BOTTOM, "Recording-Stop-Cause", rec->stop_cause);
+			switch_event_fire(&event);
+		}
+		goto end;
+	}
 
 	if (conference_utils_test_flag(conference, CFLAG_TRANSCODE_VIDEO)) {
 		char *orig_path = rec->path;
@@ -273,8 +318,9 @@ void *SWITCH_THREAD_FUNC conference_record_thread_run(switch_thread_t *thread, v
 		}
 	}
 
-	if (switch_core_file_open(&member->rec->fh, rec->path, (uint8_t) conference->channels, conference->rate, flags, rec->pool) != SWITCH_STATUS_SUCCESS) {
+	if (switch_core_file_open(&member->rec->fh, rec->path, record_channels, conference->rate, flags, rec->pool) != SWITCH_STATUS_SUCCESS) {
 		switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_ERROR, "Error Opening File [%s]\n", rec->path);
+		rec->stop_cause = "file-open-failed";
 
 		if (test_eflag(conference, EFLAG_RECORD) &&
 			switch_event_create_subclass(&event, SWITCH_EVENT_CUSTOM, CONF_EVENT_MAINT) == SWITCH_STATUS_SUCCESS) {
@@ -282,9 +328,15 @@ void *SWITCH_THREAD_FUNC conference_record_thread_run(switch_thread_t *thread, v
 			switch_event_add_header_string(event, SWITCH_STACK_BOTTOM, "Action", "start-recording");
 			switch_event_add_header_string(event, SWITCH_STACK_BOTTOM, "Path", rec->path);
 			switch_event_add_header_string(event, SWITCH_STACK_BOTTOM, "Error", "File could not be opened for recording");
+			switch_event_add_header_string(event, SWITCH_STACK_BOTTOM, "Recording-Stop-Cause", rec->stop_cause);
 			switch_event_fire(&event);
 		}
 
+		goto end;
+	}
+	if (rec->view_anchor_id && (member->rec->fh.channels != 2 || member->rec->fh.real_channels != 2)) {
+		rec->stop_cause = "unsupported-file-channel-contract";
+		switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_ERROR, "Record view file did not preserve two channels [%s]\n", rec->path);
 		goto end;
 	}
 
@@ -304,6 +356,7 @@ void *SWITCH_THREAD_FUNC conference_record_thread_run(switch_thread_t *thread, v
 		switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_DEBUG, "Setup timer success interval: %u  samples: %u\n", conference->interval, samples);
 	} else {
 		switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_ERROR, "Timer Setup Failed.  Conference Cannot Start\n");
+		rec->stop_cause = "timer-init-failed";
 		goto end;
 	}
 
@@ -325,14 +378,18 @@ void *SWITCH_THREAD_FUNC conference_record_thread_run(switch_thread_t *thread, v
 
 	if (conference_member_add(conference, member) != SWITCH_STATUS_SUCCESS) {
 		switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_ERROR, "Error Joining Conference\n");
+		rec->stop_cause = "recorder-join-failed";
 		goto end;
 	}
+	joined = SWITCH_TRUE;
 
 	while (conference_utils_member_test_flag(member, MFLAG_RUNNING) && conference_utils_test_flag(conference, CFLAG_RUNNING) && (conference->count + conference->count_ghosts) > 0) {
 
 		len = 0;
 
+		switch_mutex_lock(member->audio_out_mutex);
 		mux_used = (uint32_t) switch_buffer_inuse(member->mux_buffer);
+		switch_mutex_unlock(member->audio_out_mutex);
 
 		if (conference_utils_member_test_flag(member, MFLAG_FLUSH_BUFFER)) {
 			if (mux_used) {
@@ -357,26 +414,34 @@ void *SWITCH_THREAD_FUNC conference_record_thread_run(switch_thread_t *thread, v
 			//low_count = 0;
 
 			if ((rlen = (uint32_t) switch_buffer_read(member->mux_buffer, data_buf, data_buf_len))) {
-				len = (switch_size_t) rlen / sizeof(int16_t) / conference->channels;
+					len = (switch_size_t) rlen / sizeof(int16_t) / record_channels;
 			}
 			switch_mutex_unlock(member->audio_out_mutex);
 		}
 
 		if (len == 0) {
+			switch_mutex_lock(member->audio_out_mutex);
 			mux_used = (uint32_t) switch_buffer_inuse(member->mux_buffer);
+			switch_mutex_unlock(member->audio_out_mutex);
 
 			if (mux_used >= data_buf_len) {
 				goto again;
 			}
 
+			/* The conference mixer already supplies one complete audio block,
+			 * including silence, per mix tick. Recorder scheduling is not a
+			 * second media clock: a temporarily empty queue must not insert
+			 * samples ahead of the next mixed block. Preserve video pacing. */
+			if (!(flags & SWITCH_FILE_FLAG_VIDEO)) goto loop;
 			memset(data_buf, 255, (switch_size_t) data_buf_len);
 			len = (switch_size_t) samples;
 		}
 
 		if (!conference_utils_member_test_flag(member, MFLAG_PAUSE_RECORDING)) {
-			if (!len || switch_core_file_write(&member->rec->fh, data_buf, &len) != SWITCH_STATUS_SUCCESS) {
-				switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_DEBUG, "Write Failed\n");
-				conference_utils_member_clear_flag_locked(member, MFLAG_RUNNING);
+				if (!len || switch_core_file_write(&member->rec->fh, data_buf, &len) != SWITCH_STATUS_SUCCESS) {
+					switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_DEBUG, "Write Failed\n");
+					member->rec->stop_cause = "file-write-failed";
+					conference_utils_member_clear_flag_locked(member, MFLAG_RUNNING);
 			}
 		}
 
@@ -386,15 +451,41 @@ void *SWITCH_THREAD_FUNC conference_record_thread_run(switch_thread_t *thread, v
 	}							/* Rinse ... Repeat */
 
  end:
+	if (rec->view_anchor_id && !rec->stop_cause) {
+		rec->stop_cause = conference_record_view_anchor_ready(conference, rec->view_anchor_id) ? "room-ended" : "anchor-left";
+	}
 
-	for(;;) {
+	/* The mixer holds conference->mutex while selecting a running member
+	 * and enqueueing its block. Seal admission after any in-flight enqueue
+	 * before draining; never hold that mutex during file I/O. */
+	if (joined) {
+		switch_mutex_lock(conference->mutex);
+		conference_utils_member_clear_flag_locked(member, MFLAG_RUNNING);
+		switch_mutex_unlock(conference->mutex);
+	}
+
+	/* A stop during pause must not publish mixed audio queued since the last
+	 * pause flush. Keep the existing compact-pause semantics at the tail. */
+	if (member->mux_buffer &&
+		(switch_test_flag((&member->rec->fh), SWITCH_FILE_PAUSE) ||
+		 conference_utils_member_test_flag(member, MFLAG_PAUSE_RECORDING) ||
+		 conference_utils_member_test_flag(member, MFLAG_FLUSH_BUFFER))) {
+		switch_mutex_lock(member->audio_out_mutex);
+		switch_buffer_zero(member->mux_buffer);
+		switch_mutex_unlock(member->audio_out_mutex);
+	}
+
+	for(; member->mux_buffer;) {
 		switch_mutex_lock(member->audio_out_mutex);
 		rlen = (uint32_t) switch_buffer_read(member->mux_buffer, data_buf, data_buf_len);
 		switch_mutex_unlock(member->audio_out_mutex);
 
 		if (rlen > 0) {
-			len = (switch_size_t) rlen / sizeof(int16_t)/ conference->channels;
-			switch_core_file_write(&member->rec->fh, data_buf, &len);
+			len = (switch_size_t) rlen / sizeof(int16_t)/ record_channels;
+			if (switch_core_file_write(&member->rec->fh, data_buf, &len) != SWITCH_STATUS_SUCCESS &&
+				(rec->view_anchor_id || !member->rec->stop_cause)) {
+				member->rec->stop_cause = "file-write-failed";
+			}
 		} else {
 			break;
 		}
@@ -402,7 +493,7 @@ void *SWITCH_THREAD_FUNC conference_record_thread_run(switch_thread_t *thread, v
 
 	switch_safe_free(data_buf);
 	switch_core_timer_destroy(&timer);
-	conference_member_del(conference, member);
+	if (joined) conference_member_del(conference, member);
 
 	if (canvas) {
 		canvas->send_keyframe = 1;
@@ -414,7 +505,11 @@ void *SWITCH_THREAD_FUNC conference_record_thread_run(switch_thread_t *thread, v
 	if (switch_test_flag((&member->rec->fh), SWITCH_FILE_OPEN)) {
 		switch_mutex_lock(conference->mutex);
 		switch_mutex_unlock(conference->mutex);
-		switch_core_file_pre_close(&member->rec->fh);
+		pre_close_status = switch_core_file_pre_close(&member->rec->fh);
+		if (rec->view_anchor_id &&
+			(pre_close_status != SWITCH_STATUS_SUCCESS || member->rec->fh.sample_count != member->rec->fh.samples_out)) {
+			member->rec->stop_cause = "file-write-failed";
+		}
 		switch_core_file_get_string(&member->rec->fh, SWITCH_AUDIO_COL_STR_FILE_SIZE, &file_size);
 		switch_core_file_get_string(&member->rec->fh, SWITCH_AUDIO_COL_STR_FILE_TRIMMED, &file_trimmed);
 		switch_core_file_get_string(&member->rec->fh, SWITCH_AUDIO_COL_STR_FILE_TRIMMED_MS, &file_trimmed_ms);
@@ -428,6 +523,7 @@ void *SWITCH_THREAD_FUNC conference_record_thread_run(switch_thread_t *thread, v
 		conference_event_add_data(conference, event);
 		switch_event_add_header_string(event, SWITCH_STACK_BOTTOM, "Action", "stop-recording");
 		switch_event_add_header_string(event, SWITCH_STACK_BOTTOM, "Path", rec->path);
+		if (rec->stop_cause) switch_event_add_header_string(event, SWITCH_STACK_BOTTOM, "Recording-Stop-Cause", rec->stop_cause);
 		switch_event_add_header_string(event, SWITCH_STACK_BOTTOM, "Other-Recordings", conference->record_count ? "true" : "false");
 		switch_event_add_header(event, SWITCH_STACK_BOTTOM, "Samples-Out", "%ld", (long) member->rec->fh.samples_out);
 		switch_event_add_header(event, SWITCH_STACK_BOTTOM, "Samplerate", "%ld", (long) member->rec->fh.samplerate);
@@ -455,8 +551,11 @@ void *SWITCH_THREAD_FUNC conference_record_thread_run(switch_thread_t *thread, v
 	switch_mutex_lock(conference->flag_mutex);
 	for (rp = conference->rec_node_head; rp; rp = rp->next) {
 		if (rec == rp) {
-			conference->rec_node_head = rp->next;
+			if (last) last->next = rp->next;
+			else conference->rec_node_head = rp->next;
+			break;
 		}
+		last = rp;
 	}
 	switch_mutex_unlock(conference->flag_mutex);
 

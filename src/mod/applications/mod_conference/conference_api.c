@@ -126,7 +126,8 @@ api_command_t conference_api_sub_commands[] = {
 	{"vid-fgimg", (void_fn_t) & conference_api_sub_canvas_fgimg, CONF_API_SUB_ARGS_SPLIT, "vid-fgimg", "<file> | clear [<canvas-id>]"},
 	{"vid-bgimg", (void_fn_t) & conference_api_sub_canvas_bgimg, CONF_API_SUB_ARGS_SPLIT, "vid-bgimg", "<file> | clear [<canvas-id>]"},
 	{"vid-bandwidth", (void_fn_t) & conference_api_sub_vid_bandwidth, CONF_API_SUB_ARGS_SPLIT, "vid-bandwidth", "<BW>"},
-	{"vid-personal", (void_fn_t) & conference_api_sub_vid_personal, CONF_API_SUB_ARGS_SPLIT, "vid-personal", "[on|off]"}
+	{"vid-personal", (void_fn_t) & conference_api_sub_vid_personal, CONF_API_SUB_ARGS_SPLIT, "vid-personal", "[on|off]"},
+	{"recordview", (void_fn_t) & conference_api_sub_recordview, CONF_API_SUB_ARGS_SPLIT, "recordview", "<filename> <anchor_member_id>"}
 };
 
 switch_status_t conference_api_sub_pause_play(conference_obj_t *conference, switch_stream_handle_t *stream, int argc, char **argv)
@@ -3411,6 +3412,7 @@ switch_status_t conference_api_sub_relate(conference_obj_t *conference, switch_s
 	action = strdup(argv[4]);
 	members = switch_separate_string(lbuf_members, ',', members_array, (sizeof(members_array) / sizeof(members_array[0])));
 	other_members = switch_separate_string(lbuf_other_members, ',', other_members_array, (sizeof(other_members_array) / sizeof(other_members_array[0])));
+	switch_mutex_lock(conference->mutex);
 	if (members && other_members) {
 		int i, i2;
 		uint32_t member_id, other_member_id;
@@ -3427,6 +3429,7 @@ switch_status_t conference_api_sub_relate(conference_obj_t *conference, switch_s
 			}
 		}
 	}
+	switch_mutex_unlock(conference->mutex);
 	switch_safe_free(lbuf_members);
 	switch_safe_free(lbuf_other_members);
 	switch_safe_free(action);
@@ -3734,7 +3737,6 @@ switch_status_t conference_api_sub_check_record(conference_obj_t *conference, sw
 	if (!x) {
 		stream->write_function(stream, "-ERR Conference is not being recorded.\n");
 	}
-	switch_mutex_unlock(conference->flag_mutex);
 
 	return SWITCH_STATUS_SUCCESS;
 }
@@ -3794,7 +3796,6 @@ switch_status_t conference_api_sub_record(conference_obj_t *conference, switch_s
 			return SWITCH_STATUS_SUCCESS;
 		}
 	}
-	switch_mutex_unlock(conference->flag_mutex);
 
 
 	if (id > 0) {
@@ -3805,7 +3806,76 @@ switch_status_t conference_api_sub_record(conference_obj_t *conference, switch_s
 
 	conference->record_filename = switch_core_strdup(conference->pool, argv[2]);
 	conference->record_count++;
-	conference_record_launch_thread(conference, argv[2], id - 1, SWITCH_FALSE);
+	conference_record_launch_thread(conference, argv[2], id - 1, SWITCH_FALSE, 0, SWITCH_TRUE);
+	switch_mutex_unlock(conference->flag_mutex);
+	return SWITCH_STATUS_SUCCESS;
+}
+
+switch_status_t conference_api_sub_recordview(conference_obj_t *conference, switch_stream_handle_t *stream, int argc, char **argv)
+{
+	conference_member_t *anchor = NULL;
+	conference_record_t *rec;
+	char *end = NULL;
+	unsigned long parsed;
+	uint32_t anchor_id;
+
+	switch_assert(conference != NULL);
+	switch_assert(stream != NULL);
+
+	if (argc != 4 || zstr(argv[2]) || zstr(argv[3])) return SWITCH_STATUS_GENERR;
+
+	errno = 0;
+	parsed = strtoul(argv[3], &end, 10);
+	if (errno || !end || *end || !parsed || parsed > UINT32_MAX) {
+		stream->write_function(stream, "-ERR Invalid record view anchor\n");
+		return SWITCH_STATUS_SUCCESS;
+	}
+	anchor_id = (uint32_t) parsed;
+	end = strrchr(argv[2], '.');
+	if (argv[2][0] != '/' || strchr(argv[2], '{') || strchr(argv[2], '}') ||
+		strstr(argv[2], SWITCH_URL_SEPARATOR) || !end || strcasecmp(end, ".wav")) {
+		stream->write_function(stream, "-ERR Record view requires a plain absolute .wav path\n");
+		return SWITCH_STATUS_SUCCESS;
+	}
+
+	if (conference->channels != 1 || conference->interval != 20 ||
+		(conference->rate != 8000 && conference->rate != 16000 && conference->rate != 48000)) {
+		stream->write_function(stream, "-ERR Record view requires mono 8/16/48kHz conference at 20ms\n");
+		return SWITCH_STATUS_SUCCESS;
+	}
+	if (conference->canvases[0] || conference_utils_test_flag(conference, CFLAG_TRANSCODE_VIDEO)) {
+		stream->write_function(stream, "-ERR Record view does not support video\n");
+		return SWITCH_STATUS_SUCCESS;
+	}
+
+	if (!(anchor = conference_member_get(conference, anchor_id))) {
+		stream->write_function(stream, "-ERR Record view anchor %u not found or not running\n", anchor_id);
+		return SWITCH_STATUS_SUCCESS;
+	}
+	switch_thread_rwlock_unlock(anchor->rwlock);
+
+	/* Reserve the path and launch under the same room-local lock.  This closes
+	 * the check/start race without claiming uniqueness across conferences. */
+	switch_mutex_lock(conference->flag_mutex);
+	for (rec = conference->rec_node_head; rec; rec = rec->next) {
+		char *path_a = strrchr(rec->path, '}');
+		char *path_b = strrchr(argv[2], '}');
+		path_a = path_a ? path_a + 1 : rec->path;
+		path_b = path_b ? path_b + 1 : argv[2];
+		while (*path_a == ' ') path_a++;
+		while (*path_b == ' ') path_b++;
+		if (!strcmp(path_a, path_b)) {
+			stream->write_function(stream, "-ERR file [%s] is already being used for recording.\n", rec->path);
+			switch_mutex_unlock(conference->flag_mutex);
+			return SWITCH_STATUS_SUCCESS;
+		}
+	}
+	conference->record_filename = switch_core_strdup(conference->pool, argv[2]);
+	conference->record_count++;
+	conference_record_launch_thread(conference, argv[2], -1, SWITCH_FALSE, anchor_id, SWITCH_TRUE);
+	switch_mutex_unlock(conference->flag_mutex);
+
+	stream->write_function(stream, "+OK Record view file %s anchor %u\n", argv[2], anchor_id);
 	return SWITCH_STATUS_SUCCESS;
 }
 

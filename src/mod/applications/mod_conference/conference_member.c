@@ -1209,8 +1209,6 @@ switch_status_t conference_member_del(conference_obj_t *conference, conference_m
 	
 	lock_member(member);
 
-	conference_member_del_relationship(member, 0);
-
 	conference_cdr_del(member);
 	
 	if (member->agc) {
@@ -1235,6 +1233,7 @@ switch_status_t conference_member_del(conference_obj_t *conference, conference_m
 
 	member->avatar_patched = 0;
 	switch_mutex_lock(conference->mutex);
+	conference_member_del_relationship(member, 0);
 	switch_mutex_lock(conference->member_mutex);
 	switch_mutex_lock(member->audio_in_mutex);
 	switch_mutex_lock(member->audio_out_mutex);
