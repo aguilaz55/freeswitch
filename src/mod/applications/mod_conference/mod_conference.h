@@ -585,6 +585,8 @@ typedef struct conference_record {
 	struct conference_record *next;
 	switch_file_handle_t fh;
 	int canvas_id;
+	uint32_t view_anchor_id;
+	const char *stop_cause;
 } conference_record_t;
 
 typedef enum {
@@ -1158,7 +1160,7 @@ conference_obj_t *conference_new(char *name, conference_xml_cfg_t cfg, switch_co
 switch_status_t chat_send(switch_event_t *message_event);
 
 
-void conference_record_launch_thread(conference_obj_t *conference, char *path, int canvas_id, switch_bool_t autorec);
+void conference_record_launch_thread(conference_obj_t *conference, char *path, int canvas_id, switch_bool_t autorec, uint32_t view_anchor_id, switch_bool_t flag_mutex_locked);
 
 typedef switch_status_t (*conference_api_args_cmd_t) (conference_obj_t *, switch_stream_handle_t *, int, char **);
 typedef switch_status_t (*conference_api_member_cmd_t) (conference_member_t *, switch_stream_handle_t *, void *);
@@ -1262,6 +1264,7 @@ switch_status_t conference_api_sub_vid_flip(conference_member_t *member, switch_
 switch_status_t conference_api_sub_vid_border(conference_member_t *member, switch_stream_handle_t *stream, void *data);
 switch_status_t conference_api_sub_transfer(conference_obj_t *conference, switch_stream_handle_t *stream, int argc, char **argv);
 switch_status_t conference_api_sub_record(conference_obj_t *conference, switch_stream_handle_t *stream, int argc, char **argv);
+switch_status_t conference_api_sub_recordview(conference_obj_t *conference, switch_stream_handle_t *stream, int argc, char **argv);
 switch_status_t conference_api_sub_norecord(conference_obj_t *conference, switch_stream_handle_t *stream, int argc, char **argv);
 switch_status_t conference_api_sub_vid_bandwidth(conference_obj_t *conference, switch_stream_handle_t *stream, int argc, char **argv);
 switch_status_t conference_api_sub_vid_personal(conference_obj_t *conference, switch_stream_handle_t *stream, int argc, char **argv);

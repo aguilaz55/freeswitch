@@ -204,6 +204,38 @@ void conference_send_notify(conference_obj_t *conference, const char *status, co
 }
 
 
+/* Called only while conference->mutex is held.  The returned pointer is never
+ * retained beyond the current mixer tick. */
+static conference_member_t *conference_record_view_anchor_locked(conference_obj_t *conference, uint32_t anchor_id)
+{
+	conference_member_t *anchor;
+
+	for (anchor = conference->members; anchor; anchor = anchor->next) {
+		if (anchor->id == anchor_id && anchor->session &&
+			!conference_utils_member_test_flag(anchor, MFLAG_NOCHANNEL) &&
+			conference_utils_member_test_flag(anchor, MFLAG_RUNNING) &&
+			conference_utils_member_test_flag(anchor, MFLAG_INTREE) &&
+			!conference_utils_member_test_flag(anchor, MFLAG_KICKED) &&
+			switch_channel_up(switch_core_session_get_channel(anchor->session))) {
+			return anchor;
+		}
+	}
+	return NULL;
+}
+
+static switch_bool_t conference_record_view_source_blocked(conference_member_t *source, conference_member_t *anchor)
+{
+	conference_relationship_t *rel;
+
+	for (rel = source->relationships; rel; rel = rel->next) {
+		if ((rel->id == anchor->id || rel->id == 0) && !switch_test_flag(rel, RFLAG_CAN_SPEAK)) return SWITCH_TRUE;
+	}
+	for (rel = anchor->relationships; rel; rel = rel->next) {
+		if ((rel->id == source->id || rel->id == 0) && !switch_test_flag(rel, RFLAG_CAN_HEAR)) return SWITCH_TRUE;
+	}
+	return SWITCH_FALSE;
+}
+
 /* Main monitor thread (1 per distinct conference room) */
 void *SWITCH_THREAD_FUNC conference_thread_run(switch_thread_t *thread, void *obj)
 {
@@ -372,7 +404,8 @@ void *SWITCH_THREAD_FUNC conference_thread_run(switch_thread_t *thread, void *ob
 			conference_utils_member_clear_flag_locked(imember, MFLAG_HAS_AUDIO);
 			switch_mutex_lock(imember->audio_in_mutex);
 
-			if (switch_buffer_inuse(imember->audio_buffer) >= bytes
+			if (conference_utils_member_test_flag(imember, MFLAG_RUNNING) &&
+				switch_buffer_inuse(imember->audio_buffer) >= bytes
 				&& (buf_read = (uint32_t) switch_buffer_read(imember->audio_buffer, imember->frame, bytes))) {
 				imember->read = buf_read;
 				conference_utils_member_set_flag_locked(imember, MFLAG_HAS_AUDIO);
@@ -442,7 +475,7 @@ void *SWITCH_THREAD_FUNC conference_thread_run(switch_thread_t *thread, void *ob
 				char *rfile = switch_channel_expand_variables(channel, conference->auto_record);
 
 				switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_INFO, "Auto recording file: %s\n", rfile);
-				conference_record_launch_thread(conference, rfile, -1, SWITCH_TRUE);
+					conference_record_launch_thread(conference, rfile, -1, SWITCH_TRUE, 0, SWITCH_FALSE);
 
 				if (rfile != conference->auto_record) {
 					conference->record_filename = switch_core_strdup(conference->pool, rfile);
@@ -576,6 +609,7 @@ void *SWITCH_THREAD_FUNC conference_thread_run(switch_thread_t *thread, void *ob
 			/* Use more bits in the main_frame to preserve the exact sum of the audio samples. */
 			int main_frame[SWITCH_RECOMMENDED_BUFFER_SIZE] = { 0 };
 			int16_t write_frame[SWITCH_RECOMMENDED_BUFFER_SIZE] = { 0 };
+			int16_t view_frame[SWITCH_RECOMMENDED_BUFFER_SIZE] = { 0 };
 
 
 			/* Init the main frame with file data if there is any. */
@@ -599,7 +633,7 @@ void *SWITCH_THREAD_FUNC conference_thread_run(switch_thread_t *thread, void *ob
 			for (omember = conference->members; omember; omember = omember->next) {
 				conference->member_loop_count++;
 
-				if (!(conference_utils_member_test_flag(omember, MFLAG_RUNNING) && conference_utils_member_test_flag(omember, MFLAG_HAS_AUDIO))) {
+				if (!conference_utils_member_test_flag(omember, MFLAG_HAS_AUDIO)) {
 					continue;
 				}
 
@@ -621,6 +655,48 @@ void *SWITCH_THREAD_FUNC conference_thread_run(switch_thread_t *thread, void *ob
 					(!conference_utils_member_test_flag(omember, MFLAG_NOCHANNEL) && !switch_channel_test_flag(omember->channel, CF_AUDIO))) {
 					continue;
 				}
+
+				if (omember->rec && omember->rec->view_anchor_id) {
+					conference_member_t *anchor = conference_record_view_anchor_locked(conference, omember->rec->view_anchor_id);
+					if (!anchor) {
+						omember->rec->stop_cause = "anchor-left";
+						conference_utils_member_clear_flag_locked(omember, MFLAG_RUNNING);
+						continue;
+					}
+
+					bptr = (int16_t *) anchor->frame;
+					for (x = 0; x < bytes / 2; x++) {
+						int32_t left = 0;
+						int32_t right = -1;
+
+						if (conference_utils_member_test_flag(anchor, MFLAG_HAS_AUDIO) && x < anchor->read / 2) left = bptr[x];
+						if (conference_utils_member_test_flag(anchor, MFLAG_CAN_HEAR)) {
+							right = main_frame[x] - left;
+							if (conference->relationship_total) {
+								for (imember = conference->members; imember; imember = imember->next) {
+									int16_t *rptr;
+									if (imember == anchor || !conference_utils_member_test_flag(imember, MFLAG_HAS_AUDIO) ||
+										x >= imember->read / 2 || !conference_record_view_source_blocked(imember, anchor)) continue;
+									rptr = (int16_t *) imember->frame;
+									right -= rptr[x];
+								}
+							}
+						}
+						switch_normalize_to_16bit(left);
+						switch_normalize_to_16bit(right);
+						view_frame[x * 2] = (int16_t) left;
+						view_frame[x * 2 + 1] = (int16_t) right;
+					}
+
+					switch_mutex_lock(omember->audio_out_mutex);
+					ok = switch_buffer_write(omember->mux_buffer, view_frame, bytes * 2);
+					switch_mutex_unlock(omember->audio_out_mutex);
+					if (!ok) {
+						omember->rec->stop_cause = "view-buffer-write-failed";
+						conference_utils_member_clear_flag_locked(omember, MFLAG_RUNNING);
+					}
+					continue;
+				}
 				
 				if (!conference_utils_member_test_flag(omember, MFLAG_CAN_HEAR)) {
 					switch_mutex_lock(omember->audio_out_mutex);
@@ -640,7 +716,7 @@ void *SWITCH_THREAD_FUNC conference_thread_run(switch_thread_t *thread, void *ob
 					z = main_frame[x];
 
 					/* bptr[x] represents my own contribution to this audio sample */
-					if (conference_utils_member_test_flag(omember, MFLAG_HAS_AUDIO) && x <= omember->read / 2) {
+					if (conference_utils_member_test_flag(omember, MFLAG_HAS_AUDIO) && x < omember->read / 2) {
 						z -= (int32_t) bptr[x];
 					}
 
@@ -649,7 +725,7 @@ void *SWITCH_THREAD_FUNC conference_thread_run(switch_thread_t *thread, void *ob
 					*/
 					if (conference->relationship_total) {
 						for (imember = conference->members; imember; imember = imember->next) {
-							if (imember != omember && conference_utils_member_test_flag(imember, MFLAG_HAS_AUDIO)) {
+							if (imember != omember && conference_utils_member_test_flag(imember, MFLAG_HAS_AUDIO) && x < imember->read / 2) {
 								conference_relationship_t *rel;
 								switch_size_t found = 0;
 								int16_t *rptr = (int16_t *) imember->frame;
@@ -690,6 +766,7 @@ void *SWITCH_THREAD_FUNC conference_thread_run(switch_thread_t *thread, void *ob
 			}
 		} else { /* There is no source audio.  Push silence into all of the buffers */
 			int16_t write_frame[SWITCH_RECOMMENDED_BUFFER_SIZE] = { 0 };
+			int16_t view_frame[SWITCH_RECOMMENDED_BUFFER_SIZE] = { 0 };
 
 			if (conference->comfort_noise_level) {
 				switch_generate_sln_silence(write_frame, samples, conference->channels, conference->comfort_noise_level * (conference->rate / 8000));
@@ -702,6 +779,23 @@ void *SWITCH_THREAD_FUNC conference_thread_run(switch_thread_t *thread, void *ob
 
 				if (!conference_utils_member_test_flag(omember, MFLAG_RUNNING) ||
 					(!conference_utils_member_test_flag(omember, MFLAG_NOCHANNEL) && !switch_channel_test_flag(omember->channel, CF_AUDIO))) {
+					continue;
+				}
+
+				if (omember->rec && omember->rec->view_anchor_id) {
+					if (!conference_record_view_anchor_locked(conference, omember->rec->view_anchor_id)) {
+						omember->rec->stop_cause = "anchor-left";
+						conference_utils_member_clear_flag_locked(omember, MFLAG_RUNNING);
+						continue;
+					}
+					for (x = 0; x < bytes / 2; x++) view_frame[x * 2 + 1] = write_frame[x];
+					switch_mutex_lock(omember->audio_out_mutex);
+					ok = switch_buffer_write(omember->mux_buffer, view_frame, bytes * 2);
+					switch_mutex_unlock(omember->audio_out_mutex);
+					if (!ok) {
+						omember->rec->stop_cause = "view-buffer-write-failed";
+						conference_utils_member_clear_flag_locked(omember, MFLAG_RUNNING);
+					}
 					continue;
 				}
 
