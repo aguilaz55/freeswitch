@@ -2437,6 +2437,15 @@ void sofia_event_callback(nua_event_t event,
 
 					if (status == 403) {
 						switch_channel_set_flag(channel, CF_NO_CDR);
+						/* Telvox: liberar el nua_handle igual que en la rama 401/407. Sin esto, cada INVITE
+						   entrante respondido con 403 (ACL o credenciales malas) deja vivo su nua_handle_t
+						   para siempre, porque el goto end salta el manejador normal de nua_i_terminated.
+						   Upstream: signalwire/freeswitch#3312 / PR #3313. */
+						tech_pvt->sofia_private = NULL;
+						tech_pvt->nh = NULL;
+						sofia_set_flag(tech_pvt, TFLAG_BYE);
+						nua_handle_bind(nh, NULL);
+						nua_handle_destroy(nh);
 						switch_channel_hangup(channel, SWITCH_CAUSE_CALL_REJECTED);
 					} else {
 						switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_DEBUG, "detaching session %s\n", sofia_private->uuid);
